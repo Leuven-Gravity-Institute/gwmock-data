@@ -23,7 +23,7 @@ dependencies = [
   # Pure-Python HDF5 reader: HDF5 input without h5py, which has no wheel for the newest Python yet.
   "pyfive>=1.2.1", # 1.2.0 imports fsspec without declaring it
   # Timing of the multichannel series is reported as astropy quantities, as gwmock reads it.
-  "astropy>=7.0",
+  "astropy>=7.1.0",
 ]
 
 [project.optional-dependencies]
