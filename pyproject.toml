@@ -40,7 +40,7 @@ jax = ["jax>=0.5.0"]
 dev = [
   # The tests exercise HDF5, GWpy conversion and JAX-backed samples; none is a runtime dependency.
   # h5py publishes no wheel for Python 3.15 yet, and GWpy needs it; their tests skip there.
-  "gwpy>=4.1.0; python_version < '3.15'",
+  "gwpy>=4.2.0; python_version < '3.15'",
   "h5py>=3.16.0; python_version < '3.15'",
   # A frame library (lalframe) for the GWF tests; lalsuite publishes no wheel for Python 3.15, or for
   # Windows at all, where those tests skip.
