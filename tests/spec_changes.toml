@@ -1,0 +1,4 @@
+# Spec-change record.
+#
+# A pull request that changes only tests lists here each assertion it loosens or removes, and each
+# check setting it weakens, with the reason. See "Run Tests" in CONTRIBUTING.md.
