@@ -188,3 +188,25 @@ def test_check_report_rejects_malformed_xml(tmp_path: Path) -> None:
     junit.write_text('<?xml version="1.0"?><testsuites><testsuite><testcase')
     (problem,) = base_tests.check_report(junit, [])
     assert "not well-formed" in problem
+
+
+def test_a_conftest_above_the_tests_is_dropped(trees: tuple[Path, Path, Path]) -> None:
+    """A conftest.py at the root would apply to every base test, so the code under test cannot add one."""
+    base, head, work = trees
+    _write(head, "conftest.py", "import pytest\n")
+    report = base_tests.assemble(base, head, work, ["tests"])
+    assert not (work / "conftest.py").exists()
+    assert "conftest.py" in report["dropped"]
+
+
+def test_conftests_above_a_nested_protected_directory_are_dropped(tmp_path: Path) -> None:
+    """For a protected directory deeper in the tree, every directory above it is cleared."""
+    base, head, work = tmp_path / "base", tmp_path / "head", tmp_path / "work"
+    _write(base, "pkg/tests/test_a.py", "# base\n")
+    _write(head, "pkg/tests/test_a.py", "# base\n")
+    _write(head, "conftest.py", "")
+    _write(head, "pkg/conftest.py", "")
+    _write(head, "src/conftest.py", "# not above the tests: left alone\n")
+    report = base_tests.assemble(base, head, work, ["pkg/tests"])
+    assert sorted(report["dropped"]) == ["conftest.py", "pkg/conftest.py"]
+    assert (work / "src/conftest.py").exists()

@@ -6,7 +6,8 @@ its tests. It builds a work tree from the code under test (normally GitHub's mer
 base branch would hold after merging) and replaces every protected directory with the base branch's
 copy. Files that the pull request only *adds* under a protected directory are kept, so new tests run
 too, in addition to the base tests and never instead of them. A ``conftest.py`` is kept only when
-its whole directory is new: a ``conftest.py`` beside existing tests could change how they run.
+its whole directory is new: one beside existing tests, or in a directory above them, could change
+how they run.
 
 pytest is configured from the base branch's ``[tool.pytest.ini_options]``, not the pull request's,
 and plugin autoloading is switched off, so only the plugins named in the base branch's
@@ -124,6 +125,14 @@ def assemble(base: Path, head: Path, work: Path, protected: list[str]) -> dict[s
         raise FileExistsError(f"work directory {work} already exists")
     shutil.copytree(head, work, ignore=_SKIP, symlinks=True)
     report: dict[str, list[str]] = {"kept": [], "dropped": []}
+    # pytest also loads a conftest.py from every directory above the tests (up to the rootdir), so
+    # one added there would reach every base test. None is taken from the code under test.
+    for name in protected:
+        for ancestor in [Path(), *Path(name).parents][: len(Path(name).parts)]:
+            candidate = work / ancestor / "conftest.py"
+            if candidate.is_file():
+                candidate.unlink()
+                report["dropped"].append((ancestor / "conftest.py").as_posix())
     for name in protected:
         base_dir, head_dir, work_dir = base / name, head / name, work / name
         if work_dir.exists():
@@ -188,7 +197,7 @@ def run(base: Path, head: Path, work: Path) -> int:
     for label in report["kept"]:
         print(f"added by the pull request, run as well: {label}")
     for label in report["dropped"]:
-        print(f"added by the pull request, not used (conftest.py beside base tests): {label}")
+        print(f"from the code under test, not used (a conftest.py that would reach base tests): {label}")
 
     options = pyproject.get("tool", {}).get("pytest", {}).get("ini_options", {})
     (work / INI_NAME).write_text(render_ini(options))
