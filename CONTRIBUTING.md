@@ -152,6 +152,32 @@ submitting a pull request—this guide will help you get started.
     reason = "The split now floors instead of rounding; test_split_index_floors pins the new rule."
     ```
 
+    A tolerance is compared with the one passed to the same call on `main`. When a call was
+    edited, it is compared with the most similar call that changed on the other side. So when a
+    pull request removes one assertion and rewrites another to look like it, the rewritten call
+    can be paired with the removed one, and its raised tolerance is not reported on its own. On
+    `main`, in `tests/test_example.py`:
+
+    ```python
+    def test_mass_and_spin(model, x, mass, spin):
+        assert_allclose(model.mass(x), mass, rtol=1e-2)
+        assert_allclose(model.spin(x), spin, rtol=1e-8)
+    ```
+
+    In the pull request:
+
+    ```python
+    def test_mass_and_spin(model, x, mass, spin):
+        assert_allclose(model.mass(x)[1], spin, rtol=1e-2)
+    ```
+
+    Here the spin comparison went from `rtol=1e-8` to `1e-2`, but the check pairs it with the
+    removed mass comparison, which already had `1e-2`, and reports only
+    `assert-removed: tests/test_example.py::test_mass_and_spin`. The removed assertion is still
+    reported, so the change cannot go unnoticed. The entry's reason should then describe the
+    tolerance change as well as the removal (here: "spin is now compared at rtol=1e-2 instead of
+    1e-8, because ...").
+
     To see the items of your branch before you push, with `main` merged into it:
 
     ```shell

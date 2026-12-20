@@ -13,3 +13,7 @@
 [[change]]
 item = "setting-changed: .github/workflows/base_tests.yml"
 reason = "Adds the coverage-ratchet job beside the base-tests job; the base-tests job is unchanged."
+
+[[change]]
+item = "checker-changed: scripts/spec_check.py"
+reason = "Docstring only: the tolerance-loosened entry now says an edited call is compared with the most similar changed call, so a raised tolerance can fall under an assert-removed item."

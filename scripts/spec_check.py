@@ -50,8 +50,11 @@ Items, by kind:
     A tolerance in a test function was raised, removed (falling back to the default) or changed to
     something that is not a number: an ``atol``, ``rtol``, ``abs`` or ``rel`` argument, or a name
     such as ``ATOL`` or ``POSITION_TOLERANCE`` assigned a number. Each is compared with the value
-    passed to the same call on the base branch. Lowering one is not an item, and one that
-    disappears with a removed assertion is part of that ``assert-removed`` item.
+    passed to the same call on the base branch, or, for an edited call, with the most similar
+    changed call. Lowering one is not an item, and one that disappears with a removed assertion
+    is part of that ``assert-removed`` item. So an edited call that resembles a removed one more
+    than its own former self is paired with it, and a tolerance it raised is covered by the
+    ``assert-removed`` item rather than reported separately (CONTRIBUTING.md has an example).
 ``suppression-added: <file>``
     A source file has more ``# type: ignore``, ``# pyright: ignore``, ``# noqa`` or
     ``# pragma: no cover`` / ``no branch`` suppressions of any one kind and rule code (one removed
