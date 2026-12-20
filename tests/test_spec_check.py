@@ -270,6 +270,18 @@ def test_an_assert_helper_that_can_fail_still_counts(trees: tuple[Path, Path], c
             "np.testing.assert_allclose(n, n)",
             ["assert-removed"],
         ),
+        (
+            "import numpy as np\n\n\ndef other(value=(np := 1)):\n    pass\n",
+            "np.testing.assert_allclose(n, n)",
+            ["assert-removed"],
+        ),
+        (
+            "import numpy as np\n\n\ndef other():\n    global np\n    return np\n",
+            "np.testing.assert_allclose(n, n)",
+            [],
+        ),
+        ("import numpy as np\n\nother = lambda np: np\n", "np.testing.assert_allclose(n, n)", []),
+        ("import numpy as np\n", "(lambda np: np.testing.assert_allclose(n, n))(n)", ["assert-removed"]),
     ],
     ids=[
         "equal-nan-false",
@@ -282,6 +294,10 @@ def test_an_assert_helper_that_can_fail_still_counts(trees: tuple[Path, Path], c
         "same-name-assignment",
         "class-attribute",
         "global-rebinding",
+        "walrus-in-module-default",
+        "global-read-only",
+        "lambda-argument-elsewhere",
+        "lambda-argument",
     ],
 )
 def test_an_imported_helper_counts_unless_it_cannot_fail(
@@ -297,7 +313,15 @@ def test_an_imported_helper_counts_unless_it_cannot_fail(
 
 @pytest.mark.parametrize(
     "binding",
-    ["    np = object()\n", "    for np in [object()]:\n        pass\n", "    with n as np:\n        pass\n"],
+    [
+        "    np = object()\n",
+        "    for np in [object()]:\n        pass\n",
+        "    with n as np:\n        pass\n",
+        "    np = np\n",
+        "    def check(value=(np := object())):\n        pass\n",
+        "    match n:\n        case {**np}:\n            pass\n",
+    ],
+    ids=["assignment", "loop", "with", "same-name-assignment", "walrus-in-default", "match-mapping-rest"],
 )
 def test_a_helper_name_the_test_itself_binds_still_counts(trees: tuple[Path, Path], binding: str) -> None:
     """A test that binds the helper's name itself, wherever in its body, calls whatever it bound."""

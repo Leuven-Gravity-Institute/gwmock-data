@@ -31,8 +31,8 @@ Items, by kind:
     and an equality helper (``assertEqual``, ``assert_allclose``, ``assert_frame_equal``, ...)
     given equal constants or the same name twice (``assert_allclose(a, a)``), positionally or by
     keyword, unless ``equal_nan`` is anything but ``True``. Helpers are judged only as unittest's
-    (called on ``self``) or numpy's or pandas' (as imported, and not also bound by the module
-    itself where the call can see it, as a ``def``, an assignment or an argument would);
+    (called on ``self``) or numpy's or pandas' (as imported, and not bound otherwise where the call
+    reads the name, by Python's scopes; a comprehension's variable counts as its function's);
     ``assertIs`` only by identity. Other ``assert*`` calls, such as a mock's
     ``assert_called_with(1)``, always count.
 ``cases-removed: <file>::<test>``
@@ -123,6 +123,7 @@ import json
 import math
 import os
 import re
+import symtable
 import sys
 import tokenize
 import tomllib
@@ -343,22 +344,29 @@ def _imported_names(tree: ast.Module) -> dict[str, list[list[str]]]:
     return names
 
 
-def _scope_bindings(scope: ast.AST) -> set[str]:
-    """The names a module, class or function binds in its own scope, other than by importing them.
+def _module_bindings(tree: ast.Module) -> set[str]:
+    """The names a module binds at its top level other than by importing them.
 
-    That is its arguments, the ``def`` and ``class`` names in it, and every name it stores, deletes or
-    catches, lambdas and comprehensions included, but not the bodies of the functions and classes
-    defined in it, which are scopes of their own. ``x = x`` keeps what ``x`` was and binds nothing.
+    That is the ``def`` and ``class`` names, and every name stored, deleted, caught or matched outside
+    the bodies of its functions, classes and lambdas (their defaults and decorators included, as they
+    run at the top level). A comprehension's own variables are not counted, its ``:=`` targets are.
+    ``x = x`` keeps what ``x`` was and binds nothing.
     """
     bound = set()
-    pending = [*ast.iter_child_nodes(scope)]
-    if isinstance(scope, ast.FunctionDef | ast.AsyncFunctionDef):
-        pending = [scope.args, *scope.body]
+    pending: list[ast.AST] = [tree]
     while pending:
         node = pending.pop()
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            bound.add(node.name)
-            pending += [*node.decorator_list, *getattr(node, "bases", []), *getattr(node, "keywords", [])]
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda):
+            if not isinstance(node, ast.Lambda):
+                bound.add(node.name)
+                pending += node.decorator_list
+            if isinstance(node, ast.ClassDef):
+                pending += [*node.bases, *node.keywords]
+            else:
+                pending += [*node.args.defaults, *(d for d in node.args.kw_defaults if d)]
+            continue
+        if isinstance(node, ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp):
+            bound |= {n.target.id for n in ast.walk(node) if isinstance(n, ast.NamedExpr)}
             continue
         if (
             isinstance(node, ast.Assign)
@@ -370,18 +378,28 @@ def _scope_bindings(scope: ast.AST) -> set[str]:
             continue
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del):
             bound.add(node.id)
-        elif isinstance(node, ast.arg):
-            bound.add(node.arg)
         elif isinstance(node, ast.ExceptHandler | ast.MatchAs | ast.MatchStar) and node.name:
             bound.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            bound.add(node.rest)
         pending += ast.iter_child_nodes(node)
     return bound
 
 
-def _module_bindings(tree: ast.Module) -> set[str]:
-    """The names a module binds other than by importing them, ``global`` names in its functions included."""
-    declared = {name for node in ast.walk(tree) if isinstance(node, ast.Global) for name in node.names}
-    return _scope_bindings(tree) | declared
+def _symbol_table(source: bytes, label: str) -> symtable.SymbolTable | None:
+    """The module's symbol table, or ``None`` when Python cannot build it."""
+    try:
+        return symtable.symtable(source.decode(), label, "exec")
+    except (SyntaxError, UnicodeDecodeError, ValueError):
+        return None
+
+
+def _assigned_as_global(table: symtable.SymbolTable) -> set[str]:
+    """The names a function in *table* declares ``global`` and binds."""
+    names = {s.get_name() for s in table.get_symbols() if s.is_declared_global() and s.is_assigned()}
+    for child in table.get_children():
+        names |= _assigned_as_global(child)
+    return names
 
 
 _NO_VALUE = object()
@@ -512,12 +530,20 @@ def _vacuous_call(name: list[str], node: ast.Call) -> bool:
 class _TestScan(ast.NodeVisitor):
     """Collect, per function, its assertions, parametrize cases, skips and tolerances."""
 
-    def __init__(self, imported: dict[str, list[list[str]]] | None = None, bound: set[str] | None = None) -> None:
+    def __init__(
+        self,
+        imported: dict[str, list[list[str]]] | None = None,
+        bound: set[str] | None = None,
+        table: symtable.SymbolTable | None = None,
+    ) -> None:
         self.functions: dict[str, _Function] = {"<module>": _Function()}
         self._stack: list[str] = []
         self._imported = imported or {}
-        # The names bound in the module and in each scope on the stack, innermost last.
-        self._scopes: list[tuple[bool, set[str]]] = [(False, bound or set())]
+        # The names the module binds other than by import, and Python's own scopes from the module's
+        # symbol table, innermost last (None where it has none to match the code).
+        self._bound = (bound or set()) | (_assigned_as_global(table) if table else set())
+        self._tables: list[symtable.SymbolTable | None] = [table]
+        self._used: set[int] = set()
 
     def _resolve(self, node: ast.AST) -> list[list[str]]:
         """Every dotted name *node* may stand for.
@@ -536,17 +562,50 @@ class _TestScan(ast.NodeVisitor):
     def _judged(self, func: ast.AST, names: list[list[str]]) -> list[list[str]]:
         """The meanings of a called name that may judge it unable to fail.
 
-        A name bound other than by import where the call can see it (in the module, in an enclosing
-        function, or in the class whose body makes the call) may not be the imported helper there, so
-        only its name as written is judged then. Bindings in functions that do not enclose the call
-        are not seen, as in Python; a function's own names count wherever in it they are bound.
+        A name bound other than by import where the call reads it (by Python's scopes) may not be the
+        imported helper there, so only its name as written is judged then.
         """
         parts = _dotted(func)
-        innermost = len(self._scopes) - 1
-        visible = set().union(
-            *(names for depth, (is_class, names) in enumerate(self._scopes) if not is_class or depth == innermost)
+        return names[:1] if parts and self._shadowed(parts[0]) else names
+
+    def _shadowed(self, name: str) -> bool:
+        """Whether *name*, read here, may be something other than what the module imported."""
+        table = self._tables[-1]
+        if table is None:
+            return True
+        if table.get_type() != "module":
+            try:
+                symbol = table.lookup(name)
+            except KeyError:
+                return True
+            if not symbol.is_global():
+                # Local, an argument, a class attribute read in its body, or bound by an enclosing function.
+                return True
+            table = self._tables[0]
+            if table is None:
+                return True
+        try:
+            symbol = table.lookup(name)
+        except KeyError:
+            return name in self._bound
+        # An imported name also bound otherwise is told apart by the module's own bindings.
+        return name in self._bound or (symbol.is_assigned() and not symbol.is_imported())
+
+    def _scope(self, node: ast.AST, name: str) -> None:
+        """Visit *node* in the symbol table Python gives it (the enclosing one for an inlined comprehension)."""
+        parent = self._tables[-1]
+        children = parent.get_children() if parent else []
+        table = next(
+            (c for c in children if c.get_name() == name and c.get_lineno() == node.lineno and id(c) not in self._used),
+            None,
         )
-        return names[:1] if parts and parts[0] in visible else names
+        if table is not None:
+            self._used.add(id(table))
+            if table.get_type() == "type parameters":
+                table = next((c for c in table.get_children() if c.get_name() == name), None)
+        elif isinstance(node, ast.ListComp | ast.SetComp | ast.DictComp):
+            table = parent
+        self._tables.append(table)
 
     def _key(self) -> str:
         return ".".join(self._stack) or "<module>"
@@ -556,7 +615,7 @@ class _TestScan(ast.NodeVisitor):
 
     def _enter(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> None:
         self._stack.append(node.name)
-        self._scopes.append((isinstance(node, ast.ClassDef), _scope_bindings(node)))
+        self._scope(node, node.name)
         function = self.functions.setdefault(".".join(self._stack), _Function())
         if not isinstance(node, ast.ClassDef):
             for decorator in node.decorator_list:
@@ -568,8 +627,29 @@ class _TestScan(ast.NodeVisitor):
                     if isinstance(values, ast.List | ast.Tuple):
                         function.cases += len(values.elts)
         self.generic_visit(node)
-        self._scopes.pop()
+        self._tables.pop()
         self._stack.pop()
+
+    def _nested(self, node: ast.Lambda | ast.GeneratorExp | ast.ListComp | ast.SetComp | ast.DictComp) -> None:
+        names = {ast.Lambda: "lambda", ast.GeneratorExp: "genexpr", ast.ListComp: "listcomp"}
+        self._scope(node, names.get(type(node), "setcomp" if isinstance(node, ast.SetComp) else "dictcomp"))
+        self.generic_visit(node)
+        self._tables.pop()
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        self._nested(node)
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+        self._nested(node)
+
+    def visit_ListComp(self, node: ast.ListComp) -> None:
+        self._nested(node)
+
+    def visit_SetComp(self, node: ast.SetComp) -> None:
+        self._nested(node)
+
+    def visit_DictComp(self, node: ast.DictComp) -> None:
+        self._nested(node)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._enter(node)
@@ -631,7 +711,7 @@ class _TestScan(ast.NodeVisitor):
 def scan_tests(path: Path, label: str) -> _TestScan:
     """Scan one Python file under the test directories."""
     tree = _parse(path, label)
-    scan = _TestScan(_imported_names(tree), _module_bindings(tree))
+    scan = _TestScan(_imported_names(tree), _module_bindings(tree), _symbol_table(path.read_bytes(), label))
     scan.visit(tree)
     return scan
 
