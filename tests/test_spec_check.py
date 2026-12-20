@@ -357,6 +357,24 @@ def test_a_skip_is_found_whatever_order_its_name_is_bound_in(trees: tuple[Path, 
     assert _items(trees) == ["skip-added: tests/test_grid.py::test_grid"]
 
 
+@pytest.mark.parametrize(
+    ("imports", "call"),
+    [
+        ("s: object = pytest.skip\n", 's("later")'),
+        ("a = b = pytest.skip\n", 'b("later")'),
+        ("offer = off\noff = pytest.skip\n", 'offer("later")'),
+        ("import pytest as a\na = a.skip\n", 'a("later")'),
+    ],
+    ids=["annotated", "chained", "alias-of-alias", "self-referencing"],
+)
+def test_a_skip_reached_through_any_assignment_is_an_item(trees: tuple[Path, Path], imports: str, call: str) -> None:
+    """A name an annotated or chained assignment, or a chain of aliases in any order, ties to a skip is a skip."""
+    for root in trees:
+        _write(root, "tests/test_grid.py", TEST_FILE.replace("import pytest\n", "import pytest\n" + imports, 1))
+    _edit(trees, "tests/test_grid.py", "    assert n > 0\n", f"    {call}\n    assert n > 0\n")
+    assert _items(trees) == ["skip-added: tests/test_grid.py::test_grid"]
+
+
 def test_a_name_only_assigned_over_an_imported_skip_is_not_a_skip(trees: tuple[Path, Path]) -> None:
     """Binding a name that an import bound to a skip, without reading it, is not a skip."""
     for root in trees:
@@ -585,6 +603,18 @@ def test_a_type_ignore_with_empty_brackets_is_an_item(trees: tuple[Path, Path]) 
     assert _items(trees) == ["suppression-added: src/pkg/__init__.py"]
 
 
+@pytest.mark.parametrize(
+    ("once", "twice"),
+    [("noqa: E501,E501", "noqa: E501"), ("type: ignore[arg-type, arg-type]", "type: ignore[arg-type]")],
+    ids=["noqa", "type-ignore"],
+)
+def test_a_code_repeated_in_one_comment_counts_once(trees: tuple[Path, Path], once: str, twice: str) -> None:
+    """A rule code named twice in one comment suppresses one line, so a second comment naming it is an item."""
+    _write(trees[0], "src/pkg/__init__.py", f"VALUE = 1  # {once}\nOTHER = 2\n")
+    _write(trees[1], "src/pkg/__init__.py", f"VALUE = 1  # {twice}\nOTHER = 2  # {twice}\n")
+    assert _items(trees) == ["suppression-added: src/pkg/__init__.py"]
+
+
 def test_a_code_removed_from_a_suppression_comment_is_not_an_item(trees: tuple[Path, Path]) -> None:
     """Removing one of a comment's codes, or respelling them, is not an item."""
     _write(trees[0], "src/pkg/__init__.py", "VALUE = 1  # noqa: E501, F401\n")
@@ -749,6 +779,22 @@ def test_a_space_inside_a_marker_value_is_a_change(trees: tuple[Path, Path]) -> 
     """Whitespace inside a quoted marker value is part of the value."""
     _dev_group(trees[0], "h5py>=3.16; sys_platform == 'win32'")
     _dev_group(trees[1], "h5py>=3.16; sys_platform == 'win 32'")
+    assert _items(trees) == ["dependency-narrowed: dev h5py"]
+
+
+def test_marker_values_keep_their_boundaries(trees: tuple[Path, Path]) -> None:
+    """Two markers that differ only in where a quoted value ends are different markers."""
+    _dev_group(trees[0], "h5py>=3.16; sys_platform == 'linux' or os_name == 'nt'")
+    _dev_group(trees[1], "h5py>=3.16; sys_platform == \\\"linux'oros_name=='nt\\\"")
+    assert _items(trees) == ["dependency-narrowed: dev h5py"]
+
+
+def test_a_semicolon_in_a_direct_reference_is_not_a_marker(trees: tuple[Path, Path]) -> None:
+    """A ``;`` inside a direct reference's URL is part of the URL; a marker after it is still read."""
+    _dev_group(trees[0], "h5py @ https://example.invalid/h5py;build=1.whl")
+    _dev_group(trees[1], "h5py @ https://example.invalid/h5py;build=2.whl")
+    assert _items(trees) == []
+    _dev_group(trees[1], "h5py @ https://example.invalid/h5py;build=2.whl ; sys_platform == 'win32'")
     assert _items(trees) == ["dependency-narrowed: dev h5py"]
 
 

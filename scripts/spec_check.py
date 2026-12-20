@@ -282,9 +282,10 @@ def _imported_names(tree: ast.Module) -> dict[str, list[list[str]]]:
 
     ``from pytest import skip as off`` binds ``off`` to ``pytest.skip``; ``import pytest as pt`` binds
     ``pt`` to ``pytest``; ``from pytest import *`` binds each of pytest's skip, ``raises``, ``warns``
-    and ``mark`` names to itself; ``off = pytest.skip`` binds ``off`` like an import. A name keeps
-    every meaning any of these gives it, in any order and anywhere in the module, so a later binding
-    of the same name cannot hide an earlier one.
+    and ``mark`` names to itself; an assignment such as ``off = pytest.skip``, ``s: Any = off`` or
+    ``a = b = off`` binds its names like an import, followed through any chain of such aliases. A
+    name keeps every meaning any of these gives it, in any order and anywhere in the module, so a
+    later binding of the same name cannot hide an earlier one.
     """
     names: dict[str, list[list[str]]] = {}
 
@@ -295,13 +296,27 @@ def _imported_names(tree: ast.Module) -> dict[str, list[list[str]]]:
     for node in ast.walk(tree):
         for name, value in _import_bindings(node):
             bind(name, value)
+    aliases = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            parts = _dotted(node.value)
-            values = [parts, *([*bound, *parts[1:]] for bound in names.get(parts[0], []))] if parts else []
-            for value in values:
-                if value[0] in _ROOTS and value[-1] in _STAR_NAMES:
-                    bind(node.targets[0].id, value)
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets, value = [node.target], node.value
+        else:
+            continue
+        parts = _dotted(value)
+        aliases += [(target.id, parts) for target in targets if parts and isinstance(target, ast.Name)]
+    # Repeat until nothing new is bound, so an alias of an alias is found whatever the order. A
+    # meaning is kept as its root and last name only, so the passes end: there are finitely many.
+    changed = True
+    while changed:
+        changed = False
+        for name, parts in aliases:
+            for value in [parts, *([*bound, *parts[1:]] for bound in names.get(parts[0], []))]:
+                meaning = [value[0], value[-1]]
+                if value[0] in _ROOTS and value[-1] in _STAR_NAMES and meaning not in names.get(name, []):
+                    bind(name, meaning)
+                    changed = True
     return names
 
 
@@ -497,17 +512,18 @@ def _loosened(
 def _suppressions(comment: str) -> list[str]:
     """The suppressions a comment holds.
 
-    One per rule code it names (``noqa:e501``, ``type:ignore[arg-type]``), or the bare kind when it
-    names none (``noqa``, ``pragma:nocover``).
+    One per rule code it names (``noqa:e501``, ``type:ignore[arg-type]``), each once however often
+    the comment repeats it, or the bare kind when it names none (``noqa``, ``pragma:nocover``).
     """
     found = []
     for match in _SUPPRESSION.finditer(comment):
         kind = re.sub(r"\s+", "", (match["kind"] or match["noqa"] or match[0]).lower())
-        rules = [rule.strip().lower() for rule in (match["rules"] or "").split(",") if rule.strip()]
+        rules = dict.fromkeys(rule.strip().lower() for rule in (match["rules"] or "").split(",") if rule.strip())
+        codes = dict.fromkeys(code.lower() for code in re.split(r"[\s,]+", match["codes"] or "") if code)
         if rules:
             found += [f"{kind}[{rule}]" for rule in rules]
-        elif match["codes"]:
-            found += [f"{kind}:{code.lower()}" for code in re.split(r"[\s,]+", match["codes"])]
+        elif codes:
+            found += [f"{kind}:{code}" for code in codes]
         else:
             found.append(kind)
     return found
@@ -535,11 +551,19 @@ def _normalise(text: str) -> str:
 def _marker(requirement: str) -> str:
     """The environment marker of a requirement ("" for none), in a form that ignores spelling.
 
-    Spacing and quote style outside the quoted values are removed; a quoted value is kept as written.
+    The marker follows the first ``;``, or for a direct reference (``name @ url``) the first ``;``
+    after the URL, which ends at whitespace. It is kept as its tokens separated by single spaces, with
+    each quoted value written out as a JSON string: spacing and quote style do not count, while a
+    quoted value, and where it ends, does.
     """
-    _, _, marker = requirement.partition(";")
-    parts = re.split(r"""('[^']*'|"[^"]*")""", marker)
-    return "".join(f"'{part[1:-1]}'" if index % 2 else re.sub(r"\s+", "", part) for index, part in enumerate(parts))
+    name, at, rest = requirement.partition("@")
+    if at and ";" not in name:
+        after = [*re.split(r"\s+", rest.strip(), maxsplit=1), ""][1]
+        marker = after[1:] if after.startswith(";") else ""
+    else:
+        marker = requirement.partition(";")[2]
+    tokens = re.findall(r"""'[^']*'|"[^"]*"|[\w.]+|[<>=!~]+|\S""", marker)
+    return " ".join(json.dumps(token[1:-1]) if token[0] in "'\"" else token for token in tokens)
 
 
 def _package(requirement: object) -> str | None:
