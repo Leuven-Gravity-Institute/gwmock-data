@@ -96,6 +96,28 @@ submitting a pull request—this guide will help you get started.
     A surviving mutant is a change to the source that no test noticed. Either add the test that
     catches it, or convince yourself the mutant is equivalent to the original.
 
+    A pull request is also judged by the tests as they are on `main`: the **Base tests** check
+    (`scripts/base_tests.py`) runs `main`'s copy of `tests/` against the pull request's code, plus
+    any test files the pull request adds, and compares the result with a run of the same tests on
+    `main` itself. Every test that passes on `main` must also pass against the pull request; being
+    skipped or not running at all counts as a failure. Editing or deleting a test in the pull
+    request therefore does not change the tests that judge it, and a `conftest.py` added by the pull
+    request is not used. You can run the same check locally, with `main`'s copy of the script and
+    the Python version the check uses:
+
+    ```shell
+    git clone --quiet --branch main https://github.com/Leuven-Gravity-Institute/gwmock-data.git ../gwmock-data-main
+    UV_PYTHON=3.13 uv run --no-project python ../gwmock-data-main/scripts/base_tests.py \
+        --base ../gwmock-data-main --head . --work ../base-tests-work
+    ```
+
+    To change behaviour that existing tests pin down, use two pull requests:
+
+    1. A pull request that changes only tests (nothing under `src/`): it loosens or removes the
+       assertions that pin the old behaviour, and lists each such change, with its reason, in the
+       spec-change record (`tests/spec_changes.toml`).
+    2. A pull request that changes the code and adds tests for the new behaviour.
+
 8. Open a Pull Request
 
     Clearly describe the motivation and scope of your change. Link it to the relevant issue if applicable.
