@@ -191,6 +191,38 @@ def test_a_tolerance_kept_beside_a_removed_assertion_is_not_an_item(two_toleranc
     assert _items(two_tolerances) == ["assert-removed: tests/test_two.py::test_two"]
 
 
+def _two_calls(trees: tuple[Path, Path], base: str, head: str) -> list[str]:
+    """The items of a test whose two-assertion body *base* becomes *head*."""
+    for root, body in zip(trees, (base, head), strict=True):
+        _write(root, "tests/test_two.py", "import numpy as np\n\n\ndef test_two(x, y):\n" + body)
+    return _items(trees)
+
+
+def test_a_tolerance_is_compared_with_its_own_call(trees: tuple[Path, Path]) -> None:
+    """Removing the assertion with the larger tolerance does not hide raising the smaller one."""
+    base = "    assert np.allclose(x, 1, atol=1e-3)\n    assert np.allclose(y, 2, atol=1e-9)\n"
+    assert _two_calls(trees, base, "    assert np.allclose(y, 2, atol=1e-6)\n") == [
+        "assert-removed: tests/test_two.py::test_two",
+        "tolerance-loosened: tests/test_two.py::test_two atol",
+    ]
+
+
+def test_tolerances_of_calls_edited_in_place_are_compared_in_order(trees: tuple[Path, Path]) -> None:
+    """Editing both assertions' arguments while keeping their tolerances is not an item."""
+    base = "    assert np.allclose(x, 1, atol=1e-3)\n    assert np.allclose(y, 2, atol=1e-9)\n"
+    head = "    assert np.allclose(x + 0, 1, atol=1e-3)\n    assert np.allclose(y + 0, 2, atol=1e-9)\n"
+    assert _two_calls(trees, base, head) == []
+    head = "    assert np.allclose(x + 0, 1, atol=1e-3)\n    assert np.allclose(y + 0, 2, atol=1e-6)\n"
+    assert _two_calls(trees, base, head) == ["tolerance-loosened: tests/test_two.py::test_two atol"]
+
+
+def test_a_tightened_number_beside_an_unchanged_expression_is_not_an_item(trees: tuple[Path, Path]) -> None:
+    """A tolerance that is not a number does not stop the number beside it from being lowered."""
+    base = "    assert np.allclose(x, 1, atol=TOL)\n    assert np.allclose(y, 2, atol=1e-6)\n"
+    head = "    assert np.allclose(x, 1, atol=TOL)\n    assert np.allclose(y, 2, atol=1e-9)\n"
+    assert _two_calls(trees, base, head) == []
+
+
 def test_a_removed_assertion_in_a_helper_is_an_item(trees: tuple[Path, Path]) -> None:
     """A removed assertion in a helper is an item."""
     _edit(trees, "tests/test_grid.py", "    assert np.allclose(a, b, rtol=0.0, atol=1e-12)\n", "    pass\n")

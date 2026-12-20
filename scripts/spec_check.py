@@ -30,8 +30,9 @@ Items, by kind:
 ``tolerance-loosened: <file>::<function> <name>``
     A tolerance in a test function was raised, removed (falling back to the default) or changed to
     something that is not a number: an ``atol``, ``rtol``, ``abs`` or ``rel`` argument, or a name
-    such as ``ATOL`` or ``POSITION_TOLERANCE`` assigned a number. Lowering one is not an item, and
-    one that disappears with a removed assertion is part of that ``assert-removed`` item.
+    such as ``ATOL`` or ``POSITION_TOLERANCE`` assigned a number. Each is compared with the value
+    passed to the same call on the base branch. Lowering one is not an item, and one that
+    disappears with a removed assertion is part of that ``assert-removed`` item.
 ``suppression-added: <file>``
     A source file has more ``# type: ignore``, ``# pyright: ignore`` or ``# noqa`` comments.
 ``setting-changed: pyproject.toml [<table>]``
@@ -186,7 +187,10 @@ class _Function:
         self.asserts = 0
         self.cases = 0
         self.skips = 0
-        self.tolerances: dict[str, list[object]] = {}
+        #: Per tolerance name, ``(where, value)`` in source order. ``where`` identifies the call the
+        #: tolerance is passed to (the call without its tolerance arguments), so a tolerance is
+        #: compared with its own earlier value rather than with another call's.
+        self.tolerances: dict[str, list[tuple[str, object]]] = {}
 
 
 #: Positional index of the argument values in ``pytest.mark.parametrize(names, values)``.
@@ -265,9 +269,12 @@ class _TestScan(ast.NodeVisitor):
             name = _dotted(node.func)
             if name and (name[-1].startswith("assert") or name[-2:] in (["pytest", "raises"], ["pytest", "warns"])):
                 function.asserts += 1
-            for keyword in node.keywords:
-                if keyword.arg in _TOLERANCE_KEYWORDS:
-                    function.tolerances.setdefault(keyword.arg, []).append(_number(keyword.value))
+            tolerances = [k for k in node.keywords if k.arg in _TOLERANCE_KEYWORDS]
+            if tolerances:
+                bare = ast.Call(node.func, node.args, [k for k in node.keywords if k not in tolerances])
+                where = ast.dump(bare)
+                for keyword in tolerances:
+                    function.tolerances.setdefault(str(keyword.arg), []).append((where, _number(keyword.value)))
         self.generic_visit(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
@@ -282,7 +289,7 @@ class _TestScan(ast.NodeVisitor):
     def _assigned(self, targets: list[ast.expr], value: ast.expr) -> None:
         for target in targets:
             if isinstance(target, ast.Name) and _TOLERANCE_NAME.search(target.id):
-                self._current().tolerances.setdefault(target.id, []).append(_number(value))
+                self._current().tolerances.setdefault(target.id, []).append(("", _number(value)))
 
 
 def scan_tests(path: Path, label: str) -> _TestScan:
@@ -292,21 +299,41 @@ def scan_tests(path: Path, label: str) -> _TestScan:
     return scan
 
 
-def _loosened(base: list[object], head: list[object], *, fewer: bool = False) -> bool:
-    """Whether the tolerances *head* are looser than *base*.
+def _not_looser(base: object, head: object) -> bool:
+    """Whether the tolerance *head* is no looser than *base*: the same, or a number no larger."""
+    if isinstance(base, float) and isinstance(head, float):
+        return head <= base
+    return repr(head) == repr(base)
 
-    Each value in *head* must be paired with its own value in *base* that it does not exceed; with
-    *fewer* (assertions were removed, taking their tolerances with them) *head* may have fewer
-    values than *base*, otherwise the same number. Values that are not numbers must match exactly.
+
+def _loosened(base: list[tuple[str, object]], head: list[tuple[str, object]], *, removed: bool) -> bool:
+    """Whether the tolerances *head* of one name are looser than *base*.
+
+    Each tolerance is compared with the one passed to the same call on the base side. What is left
+    unpaired is a call that changed or went away:
+
+    * a base tolerance with no head tolerance left over went with a removed call, which is allowed
+      only when *removed* (assertions were removed, and are reported as such);
+    * as many left over on each side are calls edited in place, paired in source order;
+    * otherwise a head tolerance could stand for any base one, so it must be no looser than any.
     """
-    if len(head) > len(base) or (len(head) < len(base) and not fewer):
-        return True
-    if not all(isinstance(v, float) for v in (*base, *head)):
-        return bool(Counter(map(repr, head)) - Counter(map(repr, base)))
-    # Pair the largest head value with the largest base value, and so on down: if any pairing
-    # fails, every pairing does.
-    largest = sorted(base, reverse=True)
-    return any(h > b for h, b in zip(sorted(head, reverse=True), largest, strict=False))
+    pending = list(head)
+    unpaired_base = []
+    for where, value in base:
+        match = next((i for i, (w, _) in enumerate(pending) if w == where), None)
+        if match is None:
+            unpaired_base.append(value)
+            continue
+        if not _not_looser(value, pending.pop(match)[1]):
+            return True
+    unpaired_head = [value for _, value in pending]
+    if not unpaired_head:
+        return bool(unpaired_base) and not removed
+    if not unpaired_base:
+        return False  # tolerances in added calls
+    if len(unpaired_head) == len(unpaired_base):
+        return not all(_not_looser(b, h) for b, h in zip(unpaired_base, unpaired_head, strict=True))
+    return not all(_not_looser(b, h) for h in unpaired_head for b in unpaired_base)
 
 
 def suppression_count(path: Path) -> int:
@@ -349,7 +376,7 @@ def _compare_function(where: str, before: _Function, after: _Function | None) ->
     for key, values in before.tolerances.items():
         # A tolerance that went with a removed assertion is part of that item; the ones that
         # remain must still not be looser.
-        if _loosened(values, after.tolerances.get(key, []), fewer=after.asserts < before.asserts):
+        if _loosened(values, after.tolerances.get(key, []), removed=after.asserts < before.asserts):
             items.add(f"tolerance-loosened: {where} {key}")
     return items
 
