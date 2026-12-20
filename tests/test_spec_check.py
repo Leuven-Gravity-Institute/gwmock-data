@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import shutil
+import symtable
 import tomllib
 from pathlib import Path
 
@@ -282,6 +284,9 @@ def test_an_assert_helper_that_can_fail_still_counts(trees: tuple[Path, Path], c
         ),
         ("import numpy as np\n\nother = lambda np: np\n", "np.testing.assert_allclose(n, n)", []),
         ("import numpy as np\n", "(lambda np: np.testing.assert_allclose(n, n))(n)", ["assert-removed"]),
+        ("import numpy as np\n", "f = (lambda x: np, lambda np: np.testing.assert_allclose(n, n))", ["assert-removed"]),
+        ("import numpy as np\n", "f = (lambda np: np, lambda x: np.testing.assert_allclose(n, n))", []),
+        ("import numpy as np\n", "f = (lambda x: x, lambda x: np.testing.assert_allclose(n, n))", []),
     ],
     ids=[
         "equal-nan-false",
@@ -298,6 +303,9 @@ def test_an_assert_helper_that_can_fail_still_counts(trees: tuple[Path, Path], c
         "global-read-only",
         "lambda-argument-elsewhere",
         "lambda-argument",
+        "same-line-lambdas-binding-second",
+        "same-line-lambdas-binding-first",
+        "same-line-lambdas-binding-neither",
     ],
 )
 def test_an_imported_helper_counts_unless_it_cannot_fail(
@@ -335,6 +343,37 @@ def test_a_helper_name_the_test_itself_binds_still_counts(trees: tuple[Path, Pat
         header + body.replace("        np.testing.assert_allclose(n, n)\n", "        pass\n"),
     )
     assert _items(trees) == ["assert-removed: tests/test_helper.py::test_helper.inner"]
+
+
+@pytest.mark.parametrize(
+    ("line", "count"),
+    [
+        ("f = (lambda x: np, lambda np: np.testing.assert_allclose(n, n))", 2),
+        ("f = (lambda np: np, lambda x: np.testing.assert_allclose(n, n))", 1),
+    ],
+    ids=["binding-second", "binding-first"],
+)
+def test_scopes_on_one_line_are_matched_to_their_own_symbol_tables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: str, count: int
+) -> None:
+    """Two lambdas on one line are told apart by their tables' identities, not by wrapper addresses.
+
+    ``get_children`` may give a new wrapper object for the same table on another call, sometimes at
+    a freed wrapper's address. Here every call gives fresh copies, all kept alive, so a match by
+    address would take the first lambda's table for both.
+    """
+    kept = []
+    children = symtable.SymbolTable.get_children
+
+    def keep(table: symtable.SymbolTable) -> list[symtable.SymbolTable]:
+        found = [copy.copy(child) for child in children(table)]
+        kept.extend(found)
+        return found
+
+    monkeypatch.setattr(symtable.SymbolTable, "get_children", keep)
+    path = tmp_path / "test_lambdas.py"
+    path.write_text(f"import numpy as np\n\n\ndef test_helper(n):\n    {line}\n    assert n\n")
+    assert spec_check.scan_tests(path, "test_lambdas.py").functions["test_helper"].asserts == count
 
 
 def test_an_assertion_that_could_not_fail_can_be_removed(trees: tuple[Path, Path]) -> None:

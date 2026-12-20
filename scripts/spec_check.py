@@ -596,11 +596,15 @@ class _TestScan(ast.NodeVisitor):
         parent = self._tables[-1]
         children = parent.get_children() if parent else []
         table = next(
-            (c for c in children if c.get_name() == name and c.get_lineno() == node.lineno and id(c) not in self._used),
+            (
+                c
+                for c in children
+                if c.get_name() == name and c.get_lineno() == node.lineno and c.get_id() not in self._used
+            ),
             None,
         )
         if table is not None:
-            self._used.add(id(table))
+            self._used.add(table.get_id())
             if table.get_type() == "type parameters":
                 table = next((c for c in table.get_children() if c.get_name() == name), None)
         elif isinstance(node, ast.ListComp | ast.SetComp | ast.DictComp):
