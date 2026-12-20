@@ -292,13 +292,21 @@ def scan_tests(path: Path, label: str) -> _TestScan:
     return scan
 
 
-def _loosened(base: list[object], head: list[object]) -> bool:
-    """Whether the tolerances *head* are looser than *base*: only lowering one in place is not."""
-    if Counter(map(repr, base)) == Counter(map(repr, head)):
-        return False
-    if len(head) != len(base) or not all(isinstance(v, float) for v in (*base, *head)):
+def _loosened(base: list[object], head: list[object], *, fewer: bool = False) -> bool:
+    """Whether the tolerances *head* are looser than *base*.
+
+    Each value in *head* must be paired with its own value in *base* that it does not exceed; with
+    *fewer* (assertions were removed, taking their tolerances with them) *head* may have fewer
+    values than *base*, otherwise the same number. Values that are not numbers must match exactly.
+    """
+    if len(head) > len(base) or (len(head) < len(base) and not fewer):
         return True
-    return any(h > b for b, h in zip(sorted(base), sorted(head), strict=True))
+    if not all(isinstance(v, float) for v in (*base, *head)):
+        return bool(Counter(map(repr, head)) - Counter(map(repr, base)))
+    # Pair the largest head value with the largest base value, and so on down: if any pairing
+    # fails, every pairing does.
+    largest = sorted(base, reverse=True)
+    return any(h > b for h, b in zip(sorted(head, reverse=True), largest, strict=False))
 
 
 def suppression_count(path: Path) -> int:
@@ -339,11 +347,9 @@ def _compare_function(where: str, before: _Function, after: _Function | None) ->
     if after.skips > before.skips:
         items.add(f"skip-added: {where}")
     for key, values in before.tolerances.items():
-        remaining = after.tolerances.get(key, [])
-        # A tolerance that went with a removed assertion is part of that item.
-        if len(remaining) < len(values) and after.asserts < before.asserts:
-            continue
-        if _loosened(values, remaining):
+        # A tolerance that went with a removed assertion is part of that item; the ones that
+        # remain must still not be looser.
+        if _loosened(values, after.tolerances.get(key, []), fewer=after.asserts < before.asserts):
             items.add(f"tolerance-loosened: {where} {key}")
     return items
 

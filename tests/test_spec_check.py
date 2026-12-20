@@ -161,6 +161,36 @@ def test_a_tolerance_loosened_beside_a_removed_assertion_is_still_an_item(trees:
     ]
 
 
+@pytest.fixture
+def two_tolerances(trees: tuple[Path, Path]) -> tuple[Path, Path]:
+    """A test with two assertions that each set ``atol``, on both sides."""
+    for root in trees:
+        _write(
+            root,
+            "tests/test_two.py",
+            "import numpy as np\n\n\ndef test_two():\n"
+            "    assert np.allclose(1, 1, atol=1e-12)\n"
+            "    assert np.allclose(2, 2, atol=1e-12)\n",
+        )
+    return trees
+
+
+def test_a_tolerance_raised_beside_a_removed_assertion_is_an_item(two_tolerances: tuple[Path, Path]) -> None:
+    """Removing one assertion does not hide a raised tolerance on the other."""
+    _edit(two_tolerances, "tests/test_two.py", "    assert np.allclose(1, 1, atol=1e-12)\n", "")
+    _edit(two_tolerances, "tests/test_two.py", "atol=1e-12)", "atol=1e-3)")
+    assert _items(two_tolerances) == [
+        "assert-removed: tests/test_two.py::test_two",
+        "tolerance-loosened: tests/test_two.py::test_two atol",
+    ]
+
+
+def test_a_tolerance_kept_beside_a_removed_assertion_is_not_an_item(two_tolerances: tuple[Path, Path]) -> None:
+    """Removing one assertion while the other keeps its tolerance is only the removal."""
+    _edit(two_tolerances, "tests/test_two.py", "    assert np.allclose(1, 1, atol=1e-12)\n", "")
+    assert _items(two_tolerances) == ["assert-removed: tests/test_two.py::test_two"]
+
+
 def test_a_removed_assertion_in_a_helper_is_an_item(trees: tuple[Path, Path]) -> None:
     """A removed assertion in a helper is an item."""
     _edit(trees, "tests/test_grid.py", "    assert np.allclose(a, b, rtol=0.0, atol=1e-12)\n", "    pass\n")
