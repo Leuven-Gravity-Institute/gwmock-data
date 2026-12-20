@@ -114,13 +114,19 @@ def read_baseline(path: Path) -> dict[str, dict[str, float]]:
         raise UsageError(f"{path.name} must map each source file to its coverage")
     for name, entry in document.items():
         valid = isinstance(entry, dict) and set(entry) == set(KINDS)
-        valid = valid and all(
-            not isinstance(entry[kind], bool) and isinstance(entry[kind], int | float) and 0 <= entry[kind] <= 100  # noqa: PLR2004
-            for kind in KINDS
-        )
+        valid = valid and all(_percentage(entry[kind]) for kind in KINDS)
         if not valid:
-            raise UsageError(f"{path.name}: {name} must have exactly 'lines' and 'branches', each from 0 to 100")
+            raise UsageError(
+                f"{path.name}: {name} must have exactly 'lines' and 'branches', each from 0 to 100 in whole hundredths"
+            )
     return document
+
+
+def _percentage(value: object) -> bool:
+    """Whether *value* is a percentage the baseline can hold: 0 to 100, in whole hundredths."""
+    if isinstance(value, bool) or not isinstance(value, int | float) or not 0 <= value <= 100:  # noqa: PLR2004
+        return False
+    return abs(value * 100 - round(value * 100)) < 1e-6  # noqa: PLR2004
 
 
 def render_baseline(measured: dict[str, dict[str, float]]) -> str:
@@ -200,11 +206,13 @@ def measure(base: Path, head: Path, work: Path) -> tuple[int, dict[str, dict[str
 def check(base: Path, head: Path, work: Path) -> int:
     """Measure *head* and judge it against the baselines. Returns an exit status."""
     config = load_config(base_tests.read_pyproject(base))
-    status, measured = measure(base, head, work)
-    print(f"pytest exited with status {status}; {len(measured)} source file(s) measured")
+    # Read before any code under test runs: it can write to the checkouts, not to this memory.
     base_path = base / config["baseline"]
     base_baseline = read_baseline(base_path) if base_path.is_file() else {}
-    problems = judge(measured, read_baseline(head / config["baseline"]), base_baseline, config["floor"])
+    baseline = read_baseline(head / config["baseline"])
+    status, measured = measure(base, head, work)
+    print(f"pytest exited with status {status}; {len(measured)} source file(s) measured")
+    problems = judge(measured, baseline, base_baseline, config["floor"])
     for problem in problems:
         print(f"error: {problem}", file=sys.stderr)
     if problems:

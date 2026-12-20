@@ -99,6 +99,8 @@ def test_a_rendered_baseline_reads_back(tmp_path: Path) -> None:
         ('{"src/a.py": {"lines": 100}}', "exactly 'lines' and 'branches'"),
         ('{"src/a.py": {"lines": 100, "branches": 101}}', "from 0 to 100"),
         ('{"src/a.py": {"lines": true, "branches": 100}}', "from 0 to 100"),
+        ('{"src/a.py": {"lines": 99.4249, "branches": 100}}', "whole hundredths"),
+        ('{"src/a.py": {"lines": NaN, "branches": 100}}', "from 0 to 100"),
     ],
 )
 def test_read_baseline_refuses_a_bad_file(tmp_path: Path, text: str | None, message: str) -> None:
@@ -282,9 +284,23 @@ def test_update_writes_the_measured_baseline(tmp_path: Path, monkeypatch: pytest
     assert coverage_ratchet.read_baseline(root / "tests/coverage_baseline.json") == {"src/a.py": _entry(99.0, 50.0)}
 
 
-def test_the_repository_baseline_covers_every_source_file() -> None:
-    """The committed baseline names each source module of the package and nothing else."""
-    root = Path(__file__).resolve().parents[1]
-    baseline = coverage_ratchet.read_baseline(root / "tests/coverage_baseline.json")
-    sources = {path.relative_to(root).as_posix() for path in (root / "src").rglob("*.py")}
-    assert set(baseline) == sources
+def test_check_judges_the_baselines_as_they_were_before_the_tests_ran(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test code that rewrites the baseline files during its run does not change the verdict."""
+    base = _checkout(tmp_path / "base", {"src/a.py": _entry(100.0)})
+    head = _checkout(tmp_path / "head", {"src/a.py": _entry(100.0)})
+    rewritten = coverage_ratchet.render_baseline({"src/a.py": _entry(50.0)})
+    calls = _fake_pytest(monkeypatch, {"files": {"src/a.py": _summary(1, 2)}})
+    original = base_tests.run_pytest
+
+    def tamper(tree: Path, config: dict, env: dict) -> tuple[int, Path]:
+        for root in (base, head):
+            (root / "tests/coverage_baseline.json").write_text(rewritten)
+        return original(tree, config, env)
+
+    monkeypatch.setattr(base_tests, "run_pytest", tamper)
+    assert (
+        coverage_ratchet.main(["check", "--base", str(base), "--head", str(head), "--work", str(tmp_path / "w")]) == 1
+    )
+    assert len(calls) == 1

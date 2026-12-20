@@ -37,7 +37,8 @@ Items, by kind:
     disappears with a removed assertion is part of that ``assert-removed`` item.
 ``suppression-added: <file>``
     A source file has more ``# type: ignore``, ``# pyright: ignore``, ``# noqa`` or
-    ``# pragma: no cover`` / ``no branch`` comments.
+    ``# pragma: no cover`` / ``no branch`` comments of any one kind (one removed does not pay for
+    another added).
 ``coverage-lowered: <file>``
     An entry of the coverage baseline named by ``[tool.coverage-ratchet]`` (see
     ``scripts/coverage_ratchet.py``) was lowered, or removed while its source file remains.
@@ -86,6 +87,7 @@ import ast
 import difflib
 import io
 import json
+import math
 import os
 import re
 import sys
@@ -402,13 +404,17 @@ def _loosened(
     return len(paired_base) < len(unpaired_base) and not removed
 
 
-def suppression_count(path: Path) -> int:
-    """The number of suppression comments in a Python file."""
+def suppression_count(path: Path) -> Counter[str]:
+    """The suppression comments in a Python file, counted per kind (``noqa``, ``type:ignore``, ...)."""
     tokens = tokenize.generate_tokens(io.StringIO(path.read_text(encoding="utf-8", errors="replace")).readline)
+    counts: Counter[str] = Counter()
     try:
-        return sum(1 for token in tokens if token.type == tokenize.COMMENT and _SUPPRESSION.search(token.string))
+        for token in tokens:
+            if token.type == tokenize.COMMENT:
+                counts.update(re.sub(r"\s+", "", match.lower()) for match in _SUPPRESSION.findall(token.string))
     except (tokenize.TokenError, SyntaxError):
-        return 0
+        return Counter()
+    return counts
 
 
 def _normalise(text: str) -> str:
@@ -499,7 +505,9 @@ def _suppression_items(base: Path, head: Path, directories: list[str]) -> set[st
     items = set()
     for label, head_path in _python_files(head, directories).items():
         base_path = base / label
-        if suppression_count(head_path) > (suppression_count(base_path) if base_path.is_file() else 0):
+        before = suppression_count(base_path) if base_path.is_file() else Counter()
+        # Per kind: a removed noqa does not pay for an added pragma: no cover.
+        if any(count > before[kind] for kind, count in suppression_count(head_path).items()):
             items.add(f"suppression-added: {label}")
     return items
 
@@ -562,9 +570,18 @@ def _coverage_items(base: Path, head: Path, baseline: str | None) -> set[str]:
 
 
 def _lowered(before: object, after: object) -> bool:
-    """Whether a baseline value fell: a smaller number, or anything else that is not the same."""
-    numbers = all(isinstance(value, int | float) and not isinstance(value, bool) for value in (before, after))
-    return after < before if numbers else repr(after) != repr(before)  # type: ignore[operator]
+    """Whether a baseline value fell, compared in hundredths of a per cent as the ratchet compares it.
+
+    Anything that is not a finite number on the code-under-test side counts as lowered unless it is
+    unchanged.
+    """
+    numbers = all(
+        isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+        for value in (before, after)
+    )
+    if not numbers:
+        return repr(after) != repr(before)
+    return round(float(after) * 100) < round(float(before) * 100)  # type: ignore[arg-type]
 
 
 def find_items(base: Path, head: Path, config: dict) -> list[str]:

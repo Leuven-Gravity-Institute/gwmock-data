@@ -423,6 +423,12 @@ def test_an_added_coverage_exclusion_is_an_item(trees: tuple[Path, Path], commen
     assert _items(trees) == ["suppression-added: src/pkg/__init__.py"]
 
 
+def test_a_coverage_exclusion_added_beside_a_removed_noqa_is_an_item(trees: tuple[Path, Path]) -> None:
+    """Suppressions are counted per kind: removing a noqa does not pay for a new pragma: no cover."""
+    _write(trees[1], "src/pkg/__init__.py", "VALUE = 1\nif VALUE:  # pragma: no cover\n    VALUE = 2\n")
+    assert _items(trees) == ["suppression-added: src/pkg/__init__.py"]
+
+
 RATCHET = '\n[tool.coverage-ratchet]\nbaseline = "tests/coverage_baseline.json"\nfloor = 95.0\n'
 BASELINE = '{"src/pkg/__init__.py": {"branches": 100.0, "lines": 97.5}}\n'
 
@@ -444,9 +450,10 @@ def _ratchet_items(trees: tuple[Path, Path], head_baseline: str) -> list[str]:
         '{"src/pkg/__init__.py": {"branches": 99.99, "lines": 97.5}}',
         '{"src/pkg/__init__.py": {"branches": 100.0, "lines": "97.5"}}',
         '{"src/pkg/__init__.py": {"branches": 100.0}}',
+        '{"src/pkg/__init__.py": {"branches": 100.0, "lines": NaN}}',
         "{}",
     ],
-    ids=["lines-lowered", "branches-lowered", "not-a-number", "kind-removed", "entry-removed"],
+    ids=["lines-lowered", "branches-lowered", "not-a-number", "kind-removed", "not-finite", "entry-removed"],
 )
 def test_a_lowered_coverage_baseline_entry_is_an_item(trees: tuple[Path, Path], head_baseline: str) -> None:
     """Lowering or dropping an entry of the coverage baseline, for a file that remains, is an item."""
@@ -458,9 +465,10 @@ def test_a_lowered_coverage_baseline_entry_is_an_item(trees: tuple[Path, Path], 
     [
         BASELINE,
         '{"src/pkg/__init__.py": {"branches": 100.0, "lines": 100}}',
+        '{"src/pkg/__init__.py": {"branches": 100.0, "lines": 97.4999999}}',
         '{"src/pkg/__init__.py": {"branches": 100.0, "lines": 97.5}, "src/pkg/new.py": {"branches": 0, "lines": 0}}',
     ],
-    ids=["unchanged", "raised", "entry-added"],
+    ids=["unchanged", "raised", "same-hundredth", "entry-added"],
 )
 def test_a_kept_or_raised_coverage_baseline_is_not_an_item(trees: tuple[Path, Path], head_baseline: str) -> None:
     """Raising an entry or adding one for a new file is not an item."""
