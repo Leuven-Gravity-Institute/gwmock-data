@@ -2,8 +2,8 @@
 
 A pull request can change its own tests. This script judges the pull request's code with the tests
 as they are on the base branch instead, so a regression fails here whatever the pull request did to
-its tests. It builds a work tree from the code under test (normally GitHub's merge ref, the code the
-base branch would hold after merging) and replaces every protected directory with the base branch's
+its tests. It builds a work tree from the code under test (normally the pull request merged into
+the base branch) and replaces every protected directory with the base branch's
 copy. Files that the pull request only *adds* under a protected directory are kept, so new tests run
 too, in addition to the base tests and never instead of them. No ``conftest.py`` is taken from the
 code under test, under a protected directory or in any directory above one, since its hooks would
@@ -15,7 +15,13 @@ is switched off, so only the plugins named in the base branch's ``[tool.base-tes
 The check passes only if pytest exits 0 against the code under test, no test fails or errors there,
 and every test that passes in the reference run also passes against the code under test: one that
 is skipped, deselected or never collected there fails the check, however that came about. A run
-that ends early fails it as well, because its report is missing or incomplete.
+that ends early fails it as well, because its report is missing or incomplete. The reference
+report is read, and its outcomes kept in memory, before any code under test runs, so nothing the
+code under test does can change what it is compared with.
+
+What the check does not guard against is code under test that tampers with its own test run: it
+runs as the same user as this script, so it could, for example, write a JUnit report of its own
+and end the process.
 
 The script uses the standard library only, because it runs before the work tree's environment
 exists. Configuration, read from the base branch's ``pyproject.toml``::
@@ -38,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -90,7 +97,7 @@ def render_ini(options: dict) -> str:
     for key, value in options.items():
         if isinstance(value, list):
             items = [str(item) for item in value]
-            text = " ".join(items) if key == "addopts" else "\n" + "\n".join(f"    {item}" for item in items)
+            text = shlex.join(items) if key == "addopts" else "\n" + "\n".join(f"    {item}" for item in items)
         elif isinstance(value, bool):
             text = "true" if value else "false"
         else:
@@ -247,33 +254,46 @@ def run_pytest(tree: Path, config: dict[str, list[str]], env: dict[str, str]) ->
     return subprocess.run(command, cwd=tree, env=env, check=False).returncode, junit
 
 
-def judge(reference: tuple[int, Path], candidate: tuple[int, Path], expected_modules: list[str]) -> list[str]:
-    """All problems with a candidate run, given the reference run and the base test modules."""
-    (reference_status, reference_junit), (candidate_status, candidate_junit) = reference, candidate
-    reference_outcomes, problems = read_report(reference_junit)
+def judge_reference(status: int, junit: Path, expected_modules: list[str]) -> tuple[dict[str, str], list[str]]:
+    """The reference run's outcomes, with any problem that leaves nothing to judge against."""
+    outcomes, problems = read_report(junit)
     if not problems:
-        failed = sorted(key for key, outcome in reference_outcomes.items() if outcome == "failed")
-        if reference_status != 0 or failed:
+        failed = sorted(key for key, outcome in outcomes.items() if outcome == "failed")
+        if status != 0 or failed:
             problems.append(
                 f"the base branch's tests do not pass on the base branch itself (pytest status "
-                f"{reference_status}): {_names(failed)}; fix the base branch first"
+                f"{status}): {_names(failed)}; fix the base branch first"
             )
-        missing = missing_modules(reference_outcomes, expected_modules)
+        missing = missing_modules(outcomes, expected_modules)
         if missing:
             problems.append(f"the reference run has no results from base test module(s): {', '.join(missing)}")
-    if problems:
-        return [f"reference run: {problem}" for problem in problems]
-    candidate_outcomes, problems = read_report(candidate_junit)
+    return outcomes, [f"reference run: {problem}" for problem in problems]
+
+
+def judge_candidate(reference_outcomes: dict[str, str], status: int, junit: Path) -> list[str]:
+    """All problems with the candidate run, given the reference run's outcomes."""
+    outcomes, problems = read_report(junit)
     if problems:
         return problems
-    problems = compare(reference_outcomes, candidate_outcomes)
-    if candidate_status != 0:
-        problems.insert(0, f"pytest exited with status {candidate_status}")
+    problems = compare(reference_outcomes, outcomes)
+    if status != 0:
+        problems.insert(0, f"pytest exited with status {status}")
     return problems
+
+
+def _report(problems: list[str]) -> int:
+    for problem in problems:
+        print(f"error: {problem}", file=sys.stderr)
+    if not problems:
+        print("the base branch's tests pass against the code under test")
+    return 1 if problems else 0
 
 
 def run(base: Path, head: Path, work: Path) -> int:
     """Build both trees, run pytest in each, and judge the code under test. Returns an exit status."""
+    for checkout in (base, head):
+        if work.is_relative_to(checkout):
+            raise ValueError(f"work directory {work} must not be inside the checkout {checkout}")
     pyproject = read_pyproject(base)
     config = load_config(pyproject)
     work.mkdir()
@@ -294,16 +314,16 @@ def run(base: Path, head: Path, work: Path) -> int:
     env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
     env.setdefault("SETUPTOOLS_SCM_PRETEND_VERSION", "0.0.0")
     print("reference run: the base branch's tests against the base branch's code", flush=True)
-    reference_run = run_pytest(reference, config, env)
+    reference_status, reference_junit = run_pytest(reference, config, env)
+    # Read before the code under test runs: it can write to the reference tree, not to this memory.
+    reference_outcomes, problems = judge_reference(
+        reference_status, reference_junit, base_test_modules(base, config["protected"])
+    )
+    if problems:
+        return _report(problems)
     print("candidate run: the base branch's tests against the code under test", flush=True)
-    candidate_run = run_pytest(candidate, config, env)
-
-    problems = judge(reference_run, candidate_run, base_test_modules(base, config["protected"]))
-    for problem in problems:
-        print(f"error: {problem}", file=sys.stderr)
-    if not problems:
-        print("the base branch's tests pass against the code under test")
-    return 1 if problems else 0
+    candidate_status, candidate_junit = run_pytest(candidate, config, env)
+    return _report(judge_candidate(reference_outcomes, candidate_status, candidate_junit))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -313,7 +333,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--head", type=Path, required=True, help="checkout of the code under test")
     parser.add_argument("--work", type=Path, required=True, help="directory to build (must not exist)")
     args = parser.parse_args(argv)
-    return run(args.base.resolve(), args.head.resolve(), args.work.resolve())
+    try:
+        return run(args.base.resolve(), args.head.resolve(), args.work.resolve())
+    except (ValueError, FileExistsError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

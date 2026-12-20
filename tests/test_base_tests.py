@@ -116,7 +116,7 @@ def test_render_ini_matches_the_toml_table() -> None:
     )
     assert text.splitlines() == [
         "[pytest]",
-        "addopts = -q -m not slow",
+        "addopts = -q -m 'not slow'",
         "markers = ",
         "    slow: slow",
         "    unit: unit",
@@ -249,44 +249,107 @@ def _run(tmp_path: Path, name: str, status: int, cases: str) -> tuple[int, Path]
 def test_judge_passes_a_candidate_matching_the_reference(tmp_path: Path) -> None:
     """Both runs green with the same cases: no problems."""
     cases = '<testcase classname="tests.test_a" name="x"/>'
-    reference, candidate = _run(tmp_path, "r", 0, cases), _run(tmp_path, "c", 0, cases)
-    assert base_tests.judge(reference, candidate, ["tests.test_a"]) == []
+    outcomes, problems = base_tests.judge_reference(*_run(tmp_path, "r", 0, cases), ["tests.test_a"])
+    assert problems == []
+    assert base_tests.judge_candidate(outcomes, *_run(tmp_path, "c", 0, cases)) == []
 
 
 def test_judge_fails_an_all_skipped_candidate_that_exits_zero(tmp_path: Path) -> None:
     """The bypass of an added hook that skips every test: pytest exits 0, but the check fails."""
-    reference = _run(tmp_path, "r", 0, '<testcase classname="tests.test_a" name="x"/>')
+    reference = {"tests.test_a::x": "passed"}
     candidate = _run(tmp_path, "c", 0, '<testcase classname="tests.test_a" name="x"><skipped/></testcase>')
-    (problem,) = base_tests.judge(reference, candidate, ["tests.test_a"])
+    (problem,) = base_tests.judge_candidate(reference, *candidate)
     assert "skipped against the code under test: tests.test_a::x" in problem
 
 
 def test_judge_reports_a_nonzero_candidate_status_first(tmp_path: Path) -> None:
     """Pytest's own status is reported, ahead of the per-test problems."""
-    reference = _run(tmp_path, "r", 0, '<testcase classname="tests.test_a" name="x"/>')
+    reference = {"tests.test_a::x": "passed"}
     candidate = _run(tmp_path, "c", 1, '<testcase classname="tests.test_a" name="x"><failure/></testcase>')
-    problems = base_tests.judge(reference, candidate, ["tests.test_a"])
+    problems = base_tests.judge_candidate(reference, *candidate)
     assert problems == ["pytest exited with status 1", "1 test(s) failed or errored: tests.test_a::x"]
 
 
 def test_judge_fails_when_the_reference_run_is_not_green(tmp_path: Path) -> None:
     """With the base branch failing its own tests there is nothing to judge against, so the check fails."""
     reference = _run(tmp_path, "r", 1, '<testcase classname="tests.test_a" name="x"><failure/></testcase>')
-    candidate = _run(tmp_path, "c", 0, '<testcase classname="tests.test_a" name="x"/>')
-    (problem,) = base_tests.judge(reference, candidate, ["tests.test_a"])
+    _, (problem,) = base_tests.judge_reference(*reference, ["tests.test_a"])
     assert problem.startswith("reference run: the base branch's tests do not pass on the base branch itself")
 
 
 def test_judge_fails_when_the_reference_run_misses_a_module(tmp_path: Path) -> None:
     """A reference run without results from a base module cannot vouch for it."""
     reference = _run(tmp_path, "r", 0, '<testcase classname="tests.test_a" name="x"/>')
-    candidate = _run(tmp_path, "c", 0, '<testcase classname="tests.test_a" name="x"/>')
-    (problem,) = base_tests.judge(reference, candidate, ["tests.test_a", "tests.test_b"])
+    _, (problem,) = base_tests.judge_reference(*reference, ["tests.test_a", "tests.test_b"])
     assert problem == "reference run: the reference run has no results from base test module(s): tests.test_b"
 
 
 def test_judge_fails_without_a_candidate_report(tmp_path: Path) -> None:
     """A candidate run that ends before pytest writes its report fails, whatever its status."""
-    reference = _run(tmp_path, "r", 0, '<testcase classname="tests.test_a" name="x"/>')
-    (problem,) = base_tests.judge(reference, (0, tmp_path / "absent.xml"), ["tests.test_a"])
+    (problem,) = base_tests.judge_candidate({"tests.test_a::x": "passed"}, 0, tmp_path / "absent.xml")
     assert "no JUnit report" in problem
+
+
+def _fake_runs(monkeypatch: pytest.MonkeyPatch, reference_cases: str, candidate) -> list[str]:
+    """Replace run_pytest: the reference run writes *reference_cases*; the candidate run calls *candidate*."""
+    calls: list[str] = []
+
+    def fake(tree: Path, config: dict, env: dict) -> tuple[int, Path]:
+        calls.append(tree.name)
+        junit = tree / "base-tests-junit.xml"
+        if tree.name == "reference":
+            _junit(junit, reference_cases)
+            return 0, junit
+        return candidate(tree, junit)
+
+    monkeypatch.setattr(base_tests, "run_pytest", fake)
+    return calls
+
+
+def test_run_compares_with_the_reference_as_read_before_the_candidate_ran(
+    trees: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Code under test that rewrites the reference report afterwards does not change the verdict."""
+    base, head, work = trees
+    names = [f"tests.test_{m}" for m in ("a", "b")]
+    passing = "".join(f'<testcase classname="{n}" name="x"/>' for n in names)
+    skipped = "".join(f'<testcase classname="{n}" name="x"><skipped/></testcase>' for n in names)
+
+    def candidate(tree: Path, junit: Path) -> tuple[int, Path]:
+        _junit(tree.parent / "reference" / "base-tests-junit.xml", skipped)
+        _junit(junit, skipped)
+        return 0, junit
+
+    calls = _fake_runs(monkeypatch, passing, candidate)
+    monkeypatch.setattr(base_tests, "base_test_modules", lambda base, protected: names)
+    assert base_tests.run(base, head, work) == 1
+    assert calls == ["reference", "candidate"]
+
+
+def test_run_stops_before_the_candidate_when_the_reference_is_red(
+    trees: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With nothing to judge against, the code under test is not run at all."""
+    base, head, work = trees
+    calls = _fake_runs(monkeypatch, '<testcase classname="tests.test_a" name="x"><failure/></testcase>', None)
+    assert base_tests.run(base, head, work) == 1
+    assert calls == ["reference"]
+
+
+@pytest.mark.parametrize("inside", ["base", "head"])
+def test_run_refuses_a_work_directory_inside_a_checkout(trees: tuple[Path, Path, Path], inside: str) -> None:
+    """Copying a checkout into a directory inside itself would never end."""
+    base, head, _ = trees
+    work = {"base": base, "head": head}[inside] / "work"
+    with pytest.raises(ValueError, match="must not be inside the checkout"):
+        base_tests.run(base, head, work)
+    assert not work.exists()
+
+
+def test_main_reports_a_usage_problem_without_a_traceback(
+    trees: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A work directory inside a checkout is a usage error: status 2 and one line saying why."""
+    base, head, _ = trees
+    assert base_tests.main(["--base", str(base), "--head", str(head), "--work", str(head / "work")]) == 2
+    assert capsys.readouterr().err.startswith("error: work directory")

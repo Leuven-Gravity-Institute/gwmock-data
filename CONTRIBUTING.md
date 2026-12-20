@@ -102,11 +102,13 @@ submitting a pull request—this guide will help you get started.
     `main` itself. Every test that passes on `main` must also pass against the pull request; being
     skipped or not running at all counts as a failure. Editing or deleting a test in the pull
     request therefore does not change the tests that judge it, and a `conftest.py` added by the pull
-    request is not used. You can run the same check locally, with the Python version the check uses:
+    request is not used. You can run the same check locally, with `main`'s copy of the script and
+    the Python version the check uses:
 
     ```shell
-    git clone --quiet --branch main "$(git remote get-url origin)" ../gwmock-data-main
-    UV_PYTHON=3.13 python3 scripts/base_tests.py --base ../gwmock-data-main --head . --work ../base-tests-work
+    git clone --quiet --branch main https://github.com/Leuven-Gravity-Institute/gwmock-data.git ../gwmock-data-main
+    UV_PYTHON=3.13 uv run --no-project python ../gwmock-data-main/scripts/base_tests.py \
+        --base ../gwmock-data-main --head . --work ../base-tests-work
     ```
 
     To change behaviour that existing tests pin down, use two pull requests:
