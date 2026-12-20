@@ -152,16 +152,18 @@ submitting a pull request—this guide will help you get started.
     reason = "The split now floors instead of rounding; test_split_index_floors pins the new rule."
     ```
 
-    A tolerance is compared with the one passed to the same call on `main`. When a call was
-    edited, it is compared with the most similar call that changed on the other side. So when a
-    pull request removes one assertion and rewrites another to look like it, the rewritten call
-    can be paired with the removed one, and its raised tolerance is not reported on its own. On
-    `main`, in `tests/test_example.py`:
+    A tolerance is compared with the one passed to the same call on `main`. Calls that changed
+    are paired up afterwards: each changed call on `main` is scored against each changed call in
+    the pull request by how similar their text is, and pairs are taken from the most similar
+    down, each call used at most once (a tie goes to the call that comes first). So an edited call
+    is not always compared with its own former version. When a pull request removes one assertion
+    and rewrites another to look like it, the rewritten call can be paired with the removed one.
+    On `main`, in `tests/test_example.py`:
 
     ```python
     def test_mass_and_spin(model, x, mass, spin):
         assert_allclose(model.mass(x), mass, rtol=1e-2)
-        assert_allclose(model.spin(x), spin, rtol=1e-8)
+        assert_allclose(remnant_spin(x), spin, rtol=1e-8)
     ```
 
     In the pull request:
@@ -171,9 +173,12 @@ submitting a pull request—this guide will help you get started.
         assert_allclose(model.mass(x)[1], spin, rtol=1e-2)
     ```
 
-    Here the spin comparison went from `rtol=1e-8` to `1e-2`, but the check pairs it with the
-    removed mass comparison, which already had `1e-2`, and reports only
-    `assert-removed: tests/test_example.py::test_mass_and_spin`. The removed assertion is still
+    Here the spin comparison went from `rtol=1e-8` to `1e-2`. Its new form resembles the removed
+    mass comparison more than its own former version, so the check pairs it with the mass
+    comparison, which already had `1e-2`, and reports only
+    `assert-removed: tests/test_example.py::test_mass_and_spin`. A raised tolerance is covered
+    this way only up to the tolerance of the call it is paired with: at `rtol=1e-1`, the spin
+    comparison would also be reported as `tolerance-loosened`. The removed assertion is always
     reported, so the change cannot go unnoticed. The entry's reason should then describe the
     tolerance change as well as the removal (here: "spin is now compared at rtol=1e-2 instead of
     1e-8, because ...").
