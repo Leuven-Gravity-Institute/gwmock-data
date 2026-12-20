@@ -5,15 +5,17 @@ as they are on the base branch instead, so a regression fails here whatever the 
 its tests. It builds a work tree from the code under test (normally GitHub's merge ref, the code the
 base branch would hold after merging) and replaces every protected directory with the base branch's
 copy. Files that the pull request only *adds* under a protected directory are kept, so new tests run
-too, in addition to the base tests and never instead of them. A ``conftest.py`` is kept only when
-its whole directory is new: one beside existing tests, or in a directory above them, could change
-how they run.
+too, in addition to the base tests and never instead of them. No ``conftest.py`` is taken from the
+code under test, under a protected directory or in any directory above one, since its hooks would
+apply to the base tests too.
 
-pytest is configured from the base branch's ``[tool.pytest.ini_options]``, not the pull request's,
-and plugin autoloading is switched off, so only the plugins named in the base branch's
-``[tool.base-tests]`` table load. The run passes only if pytest exits 0 and its JUnit report shows
-tests from every base test module, none failed and none errored, which also catches a run that ends
-early.
+The base branch's tests also run against the base branch's own code, as a reference. pytest is
+configured from the base branch's ``[tool.pytest.ini_options]`` in both runs, and plugin autoloading
+is switched off, so only the plugins named in the base branch's ``[tool.base-tests]`` table load.
+The check passes only if pytest exits 0 against the code under test, no test fails or errors there,
+and every test that passes in the reference run also passes against the code under test: one that
+is skipped, deselected or never collected there fails the check, however that came about. A run
+that ends early fails it as well, because its report is missing or incomplete.
 
 The script uses the standard library only, because it runs before the work tree's environment
 exists. Configuration, read from the base branch's ``pyproject.toml``::
@@ -27,6 +29,9 @@ exists. Configuration, read from the base branch's ``pyproject.toml``::
 Usage::
 
     python scripts/base_tests.py --base <base checkout> --head <checkout under test> --work <new dir>
+
+The work directory receives two trees, ``reference`` (the base branch) and ``candidate`` (the code
+under test), each with its own environment and JUnit report.
 """
 
 from __future__ import annotations
@@ -108,18 +113,11 @@ def _added_files(base_dir: Path, head_dir: Path) -> list[Path]:
     return added
 
 
-def _keep_added(relative: Path, base_dir: Path) -> bool:
-    """Whether an added file may join the base copy: a ``conftest.py`` only in a wholly new directory."""
-    if relative.name != "conftest.py":
-        return True
-    return not (base_dir / relative.parent).exists()
-
-
 def assemble(base: Path, head: Path, work: Path, protected: list[str]) -> dict[str, list[str]]:
     """Build the work tree: *head* with each protected directory replaced by *base*'s copy.
 
-    Returns, per protected directory, the added files that were kept and the ones that were dropped,
-    for the job log.
+    Returns the files added by the code under test that were kept, and the ``conftest.py`` files from
+    the code under test that were dropped, for the job log.
     """
     if work.exists():
         raise FileExistsError(f"work directory {work} already exists")
@@ -141,7 +139,7 @@ def assemble(base: Path, head: Path, work: Path, protected: list[str]) -> dict[s
             shutil.copytree(base_dir, work_dir, ignore=_SKIP, symlinks=True)
         for relative in _added_files(base_dir, head_dir):
             label = f"{name}/{relative.as_posix()}"
-            if _keep_added(relative, base_dir):
+            if relative.name != "conftest.py":
                 target = work_dir / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(head_dir / relative, target)
@@ -161,61 +159,146 @@ def base_test_modules(base: Path, protected: list[str]) -> list[str]:
     return modules
 
 
-def check_report(junit: Path, expected_modules: list[str]) -> list[str]:
-    """Return the problems with a JUnit report: missing, empty, failed, errored or incomplete."""
+#: Outcomes of a test case, from best to worst.
+_OUTCOMES = ("passed", "skipped", "failed")
+
+
+def read_report(junit: Path) -> tuple[dict[str, str], list[str]]:
+    """Read a JUnit report into ``{"classname::name": outcome}``, with any problem that voids it.
+
+    The outcome is ``passed``, ``skipped`` or ``failed`` (a failure or an error). A case reported
+    twice keeps its worse outcome.
+    """
     if not junit.is_file():
-        return [f"no JUnit report at {junit}: the run ended before pytest finished"]
+        return {}, [f"no JUnit report at {junit}: the run ended before pytest finished"]
     text = junit.read_text(encoding="utf-8", errors="replace")
     # The report is written by the code under test, so it is untrusted input: without a DTD there
     # are no entity definitions to expand, which is what the XML parser attacks rely on.
     if "<!DOCTYPE" in text or "<!ENTITY" in text:
-        return [f"the JUnit report at {junit} contains a DTD, which a pytest report never does"]
+        return {}, [f"the JUnit report at {junit} contains a DTD, which a pytest report never does"]
     try:
         root = ET.fromstring(text)
     except ET.ParseError as exc:
-        return [f"the JUnit report at {junit} is not well-formed XML: {exc}"]
-    cases = list(root.iter("testcase"))
+        return {}, [f"the JUnit report at {junit} is not well-formed XML: {exc}"]
+    outcomes: dict[str, str] = {}
+    for case in root.iter("testcase"):
+        if case.find("failure") is not None or case.find("error") is not None:
+            outcome = "failed"
+        elif case.find("skipped") is not None:
+            outcome = "skipped"
+        else:
+            outcome = "passed"
+        key = f"{case.get('classname', '')}::{case.get('name', '')}"
+        previous = outcomes.get(key, outcome)
+        outcomes[key] = max(previous, outcome, key=_OUTCOMES.index)
+    if not outcomes:
+        return {}, [f"the JUnit report at {junit} holds no test cases"]
+    return outcomes, []
+
+
+def missing_modules(outcomes: dict[str, str], expected_modules: list[str]) -> list[str]:
+    """The expected test modules with no case in *outcomes*."""
+    seen = {key.split("::", 1)[0] for key in outcomes}
+    return [m for m in expected_modules if not any(s == m or s.startswith(m + ".") for s in seen)]
+
+
+#: How many test names a problem message lists before it gives a count instead.
+_SHOWN = 10
+
+
+def _names(keys: list[str]) -> str:
+    shown = ", ".join(keys[:_SHOWN])
+    return shown + (f", and {len(keys) - _SHOWN} more" if len(keys) > _SHOWN else "")
+
+
+def compare(reference: dict[str, str], candidate: dict[str, str]) -> list[str]:
+    """Problems with the candidate run, judged against the reference run of the same tests.
+
+    Any failed or errored case is a problem, and so is every case that passed in the reference run
+    but did not pass in the candidate run (skipped there, or absent).
+    """
     problems = []
-    if not cases:
-        problems.append("the JUnit report holds no test cases")
-    failed = [c for c in cases if c.find("failure") is not None or c.find("error") is not None]
+    failed = sorted(key for key, outcome in candidate.items() if outcome == "failed")
     if failed:
-        names = ", ".join(f"{c.get('classname')}::{c.get('name')}" for c in failed[:10])
-        problems.append(f"{len(failed)} test(s) failed or errored: {names}")
-    seen = {c.get("classname", "") for c in cases}
-    missing = [m for m in expected_modules if not any(s == m or s.startswith(m + ".") for s in seen)]
-    if missing:
-        problems.append(f"no results from base test module(s): {', '.join(missing)}")
+        problems.append(f"{len(failed)} test(s) failed or errored: {_names(failed)}")
+    passing = sorted(key for key, outcome in reference.items() if outcome == "passed")
+    skipped = [key for key in passing if candidate.get(key) == "skipped"]
+    if skipped:
+        problems.append(
+            f"{len(skipped)} test(s) that pass on the base branch were skipped against the code under "
+            f"test: {_names(skipped)}"
+        )
+    absent = [key for key in passing if key not in candidate]
+    if absent:
+        problems.append(
+            f"{len(absent)} test(s) that pass on the base branch did not run against the code under "
+            f"test: {_names(absent)}"
+        )
+    return problems
+
+
+def run_pytest(tree: Path, config: dict[str, list[str]], env: dict[str, str]) -> tuple[int, Path]:
+    """Create *tree*'s environment and run pytest there. Returns pytest's status and the report path."""
+    subprocess.run(["uv", "sync", "--frozen", *config["sync-args"]], cwd=tree, env=env, check=True)
+    junit = tree / "base-tests-junit.xml"
+    plugin_args = [arg for plugin in config["plugins"] for arg in ("-p", plugin)]
+    command = ["uv", "run", "--no-sync", "python", "-m", "pytest", "-c", INI_NAME, "--rootdir", "."]
+    command += [*plugin_args, f"--junitxml={junit}", *config["pytest-args"]]
+    return subprocess.run(command, cwd=tree, env=env, check=False).returncode, junit
+
+
+def judge(reference: tuple[int, Path], candidate: tuple[int, Path], expected_modules: list[str]) -> list[str]:
+    """All problems with a candidate run, given the reference run and the base test modules."""
+    (reference_status, reference_junit), (candidate_status, candidate_junit) = reference, candidate
+    reference_outcomes, problems = read_report(reference_junit)
+    if not problems:
+        failed = sorted(key for key, outcome in reference_outcomes.items() if outcome == "failed")
+        if reference_status != 0 or failed:
+            problems.append(
+                f"the base branch's tests do not pass on the base branch itself (pytest status "
+                f"{reference_status}): {_names(failed)}; fix the base branch first"
+            )
+        missing = missing_modules(reference_outcomes, expected_modules)
+        if missing:
+            problems.append(f"the reference run has no results from base test module(s): {', '.join(missing)}")
+    if problems:
+        return [f"reference run: {problem}" for problem in problems]
+    candidate_outcomes, problems = read_report(candidate_junit)
+    if problems:
+        return problems
+    problems = compare(reference_outcomes, candidate_outcomes)
+    if candidate_status != 0:
+        problems.insert(0, f"pytest exited with status {candidate_status}")
     return problems
 
 
 def run(base: Path, head: Path, work: Path) -> int:
-    """Assemble the work tree, run pytest there, and judge the result. Returns an exit status."""
+    """Build both trees, run pytest in each, and judge the code under test. Returns an exit status."""
     pyproject = read_pyproject(base)
     config = load_config(pyproject)
-    report = assemble(base, head, work, config["protected"])
+    work.mkdir()
+    reference, candidate = work / "reference", work / "candidate"
+    assemble(base, base, reference, config["protected"])
+    report = assemble(base, head, candidate, config["protected"])
     for label in report["kept"]:
         print(f"added by the pull request, run as well: {label}")
     for label in report["dropped"]:
-        print(f"from the code under test, not used (a conftest.py that would reach base tests): {label}")
+        print(f"from the code under test, not used (a conftest.py would reach base tests): {label}")
 
-    options = pyproject.get("tool", {}).get("pytest", {}).get("ini_options", {})
-    (work / INI_NAME).write_text(render_ini(options))
+    ini = render_ini(pyproject.get("tool", {}).get("pytest", {}).get("ini_options", {}))
+    for tree in (reference, candidate):
+        (tree / INI_NAME).write_text(ini)
 
-    # The work tree is a copy without version-control metadata, so a build backend that reads the
-    # version from it (hatch-vcs, setuptools-scm) is given a placeholder instead.
+    # The trees are copies without version-control metadata, so a build backend that reads the
+    # version from them (hatch-vcs, setuptools-scm) is given a placeholder instead.
     env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
     env.setdefault("SETUPTOOLS_SCM_PRETEND_VERSION", "0.0.0")
-    subprocess.run(["uv", "sync", "--frozen", *config["sync-args"]], cwd=work, env=env, check=True)
-    junit = work / "base-tests-junit.xml"
-    plugin_args = [arg for plugin in config["plugins"] for arg in ("-p", plugin)]
-    command = ["uv", "run", "--no-sync", "python", "-m", "pytest", "-c", INI_NAME, "--rootdir", "."]
-    command += [*plugin_args, f"--junitxml={junit}", *config["pytest-args"]]
-    status = subprocess.run(command, cwd=work, env=env, check=False).returncode
+    print("reference run: the base branch's tests against the base branch's code", flush=True)
+    reference_run = run_pytest(reference, config, env)
+    print("candidate run: the base branch's tests against the code under test", flush=True)
+    candidate_run = run_pytest(candidate, config, env)
 
-    problems = check_report(junit, base_test_modules(base, config["protected"]))
-    if status != 0:
-        problems.insert(0, f"pytest exited with status {status}")
+    problems = judge(reference_run, candidate_run, base_test_modules(base, config["protected"]))
     for problem in problems:
         print(f"error: {problem}", file=sys.stderr)
     if not problems:
