@@ -20,13 +20,15 @@ Items, by kind:
     A test function present on the base branch is gone (deleted, renamed or moved).
 ``assert-removed: <file>::<function>``
     A function under the test directories has fewer assertions: ``assert`` statements, calls to
-    functions whose name starts with ``assert``, and ``pytest.raises``/``pytest.warns``.
+    functions whose name starts with ``assert``, and ``pytest.raises``/``pytest.warns``. Names are
+    followed through the file's imports, so ``from pytest import raises`` counts too.
 ``cases-removed: <file>::<test>``
     A ``pytest.mark.parametrize`` list of a test has fewer cases.
 ``skip-added: <file>::<function>``
     A function under the test directories (or the module itself, ``<module>``) has more skips:
     ``skip``, ``skipif``, ``xfail`` or ``importorskip`` from pytest or unittest, as a marker or a
-    call. A skip in a test or test class the pull request adds is not an item; one in any other
+    call, under whatever name it was imported as (``from pytest import skip as off``,
+    ``import pytest as pt``). A skip in a test or test class the pull request adds is not an item; one in any other
     function it adds (a fixture, a helper, a hook) or in a ``conftest.py`` it adds is, since it can
     skip existing tests.
 ``tolerance-loosened: <file>::<function> <name>``
@@ -37,8 +39,10 @@ Items, by kind:
     disappears with a removed assertion is part of that ``assert-removed`` item.
 ``suppression-added: <file>``
     A source file has more ``# type: ignore``, ``# pyright: ignore``, ``# noqa`` or
-    ``# pragma: no cover`` / ``no branch`` comments of any one kind (one removed does not pay for
-    another added).
+    ``# pragma: no cover`` / ``no branch`` suppressions of any one kind and rule code (one removed
+    does not pay for another added). A code added to an existing comment (``# noqa: E501`` to
+    ``# noqa: E501,F401``) is an item, and so is a comment that names no code, since it suppresses
+    every rule; narrowing such a comment to named codes is therefore reported too.
 ``coverage-lowered: <file>``
     An entry of the coverage baseline named by ``[tool.coverage-ratchet]`` (see
     ``scripts/coverage_ratchet.py``) was lowered, or removed while its source file remains.
@@ -49,6 +53,10 @@ Items, by kind:
     removed. Version pins (``rev:`` lines, the commit an action is pinned to) are ignored.
 ``dependency-removed: <group> <package>``
     A dependency group or optional extra lost a package, which can make the tests that need it skip.
+``dependency-narrowed: <group> <package>``
+    A package of a dependency group or optional extra is installed in fewer environments: one of its
+    entries has an environment marker (``; python_version < '3.13'``) that the base branch's entries
+    for it lack, and none of its entries is unmarked. Removing a marker is not an item.
 
 The script reads its settings from the base branch's ``pyproject.toml``, so a pull request cannot
 change how it is judged:
@@ -125,8 +133,13 @@ _TOLERANCE_KEYWORDS = frozenset({"atol", "rtol", "abs", "rel"})
 #: Assigned names that hold a tolerance.
 _TOLERANCE_NAME = re.compile(r"(?i)^(a|r)?tol(erance)?$|_(a|r)?tol(erance)?$")
 
-#: Suppression comments.
-_SUPPRESSION = re.compile(r"type:\s*ignore|pyright:\s*ignore|noqa|pragma:\s*no\s*(?:cover|branch)", re.IGNORECASE)
+#: Suppression comments, with the rule codes they name, if any.
+_SUPPRESSION = re.compile(
+    r"(?P<kind>(?:type|pyright):\s*ignore)(?:\[(?P<rules>[^\]]*)\])?"
+    r"|(?P<noqa>noqa)(?::\s*(?P<codes>[a-z]+[0-9]+(?:[\s,]+[a-z]+[0-9]+)*))?"
+    r"|pragma:\s*no\s*(?:cover|branch)",
+    re.IGNORECASE,
+)
 
 #: Version pins that tools update on their own; they do not change what a check does.
 _PINS = (
@@ -240,12 +253,34 @@ def _number(node: ast.AST) -> object:
     return float(value)
 
 
+def _imported_names(tree: ast.Module) -> dict[str, list[str]]:
+    """The names a module's imports bind that stand for something else, as the dotted name they stand for.
+
+    ``from pytest import skip as off`` binds ``off`` to ``pytest.skip``; ``import pytest as pt`` binds
+    ``pt`` to ``pytest``. An import anywhere in the module counts, wherever the name is used.
+    """
+    names: dict[str, list[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update({alias.asname: alias.name.split(".") for alias in node.names if alias.asname})
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for alias in node.names:
+                names[alias.asname or alias.name] = [*node.module.split("."), alias.name]
+    return names
+
+
 class _TestScan(ast.NodeVisitor):
     """Collect, per function, its assertions, parametrize cases, skips and tolerances."""
 
-    def __init__(self) -> None:
+    def __init__(self, imported: dict[str, list[str]] | None = None) -> None:
         self.functions: dict[str, _Function] = {"<module>": _Function()}
         self._stack: list[str] = []
+        self._imported = imported or {}
+
+    def _resolve(self, node: ast.AST) -> list[str]:
+        """The dotted name of *node*, with an imported first name replaced by what it stands for."""
+        parts = _dotted(node)
+        return [*self._imported[parts[0]], *parts[1:]] if parts and parts[0] in self._imported else parts
 
     def _key(self) -> str:
         return ".".join(self._stack) or "<module>"
@@ -281,14 +316,19 @@ class _TestScan(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
-        if node.attr in _SKIPS and {"pytest", "unittest", "mark"} & set(_dotted(node)):
+        if node.attr in _SKIPS and {"pytest", "unittest", "mark"} & set(self._resolve(node)):
             self._current().skips += 1
         self.generic_visit(node)
+
+    def visit_Name(self, node: ast.Name) -> None:
+        name = self._resolve(node) if node.id in self._imported else []
+        if name[-1:] and name[-1] in _SKIPS and name[0] in {"pytest", "unittest"}:
+            self._current().skips += 1
 
     def visit_Call(self, node: ast.Call) -> None:
         if self._stack:
             function = self._current()
-            name = _dotted(node.func)
+            name = self._resolve(node.func)
             if name and (name[-1].startswith("assert") or name[-2:] in (["pytest", "raises"], ["pytest", "warns"])):
                 function.asserts += 1
             tolerances = [k for k in node.keywords if k.arg in _TOLERANCE_KEYWORDS]
@@ -317,8 +357,9 @@ class _TestScan(ast.NodeVisitor):
 
 def scan_tests(path: Path, label: str) -> _TestScan:
     """Scan one Python file under the test directories."""
-    scan = _TestScan()
-    scan.visit(_parse(path, label))
+    tree = _parse(path, label)
+    scan = _TestScan(_imported_names(tree))
+    scan.visit(tree)
     return scan
 
 
@@ -404,14 +445,32 @@ def _loosened(
     return len(paired_base) < len(unpaired_base) and not removed
 
 
+def _suppressions(comment: str) -> list[str]:
+    """The suppressions a comment holds.
+
+    One per rule code it names (``noqa:e501``, ``type:ignore[arg-type]``), or the bare kind when it
+    names none (``noqa``, ``pragma:nocover``).
+    """
+    found = []
+    for match in _SUPPRESSION.finditer(comment):
+        kind = re.sub(r"\s+", "", (match["kind"] or match["noqa"] or match[0]).lower())
+        if match["rules"] is not None:
+            found += [f"{kind}[{rule.strip().lower()}]" for rule in match["rules"].split(",") if rule.strip()]
+        elif match["codes"]:
+            found += [f"{kind}:{code.lower()}" for code in re.split(r"[\s,]+", match["codes"])]
+        else:
+            found.append(kind)
+    return found
+
+
 def suppression_count(path: Path) -> Counter[str]:
-    """The suppression comments in a Python file, counted per kind (``noqa``, ``type:ignore``, ...)."""
+    """The suppressions in a Python file's comments, counted per kind and rule code (see :func:`_suppressions`)."""
     tokens = tokenize.generate_tokens(io.StringIO(path.read_text(encoding="utf-8", errors="replace")).readline)
     counts: Counter[str] = Counter()
     try:
         for token in tokens:
             if token.type == tokenize.COMMENT:
-                counts.update(re.sub(r"\s+", "", match.lower()) for match in _SUPPRESSION.findall(token.string))
+                counts.update(_suppressions(token.string))
     except (tokenize.TokenError, SyntaxError):
         return Counter()
     return counts
@@ -421,6 +480,12 @@ def _normalise(text: str) -> str:
     for pattern, replacement in _PINS:
         text = pattern.sub(replacement, text)
     return text
+
+
+def _marker(requirement: str) -> str:
+    """The environment marker of a requirement, with spacing and quote style removed ("" for none)."""
+    _, _, marker = requirement.partition(";")
+    return re.sub(r"\s+", "", marker).replace('"', "'")
 
 
 def _package(requirement: object) -> str | None:
@@ -506,7 +571,8 @@ def _suppression_items(base: Path, head: Path, directories: list[str]) -> set[st
     for label, head_path in _python_files(head, directories).items():
         base_path = base / label
         before = suppression_count(base_path) if base_path.is_file() else Counter()
-        # Per kind: a removed noqa does not pay for an added pragma: no cover.
+        # Per kind and code: a removed noqa does not pay for an added pragma: no cover, nor a
+        # removed noqa: E501 for an added noqa: F401.
         if any(count > before[kind] for kind, count in suppression_count(head_path).items()):
             items.add(f"suppression-added: {label}")
     return items
@@ -531,9 +597,24 @@ def _setting_items(base: Path, head: Path, config: dict) -> set[str]:
             continue
         after = after if isinstance(after, dict) else {}
         for group, requirements in before.items():
-            kept = {_package(r) for r in (after.get(group) or [])}
-            items |= {f"dependency-removed: {group} {p}" for p in {_package(r) for r in requirements} - kept - {None}}
+            markers_before, markers_after = _markers(requirements), _markers(after.get(group) or [])
+            for package, markers in markers_before.items():
+                if package not in markers_after:
+                    items.add(f"dependency-removed: {group} {package}")
+                elif "" not in markers_after[package] and not markers_after[package] <= markers:
+                    # Installed in fewer environments: a marker it did not have, and no entry without one.
+                    items.add(f"dependency-narrowed: {group} {package}")
     return items
+
+
+def _markers(requirements: object) -> dict[str, set[str]]:
+    """Per package of a dependency group, the environment markers of its entries."""
+    markers: dict[str, set[str]] = {}
+    for requirement in requirements if isinstance(requirements, list) else []:
+        package = _package(requirement)
+        if package is not None:
+            markers.setdefault(package, set()).add(_marker(requirement))
+    return markers
 
 
 def coverage_baseline(pyproject: dict) -> str | None:

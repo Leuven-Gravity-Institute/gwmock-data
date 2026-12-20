@@ -303,6 +303,45 @@ def test_an_added_skip_is_an_item(trees: tuple[Path, Path], old: str, new: str) 
     assert _items(trees) == ["skip-added: tests/test_grid.py::test_grid"]
 
 
+@pytest.mark.parametrize(
+    ("imports", "old", "new"),
+    [
+        ("from pytest import importorskip\n", "    assert n > 0\n", '    importorskip("h5py")\n    assert n > 0\n'),
+        ("from pytest import skip as off\n", "    assert n > 0\n", '    off("not now")\n    assert n > 0\n'),
+        ("import pytest as pt\n", "    assert n > 0\n", '    pt.skip("not now")\n    assert n > 0\n'),
+        ("from pytest import mark\n", "@pytest.mark.parametrize", "@mark.skip\n@pytest.mark.parametrize"),
+        ("from unittest import skipIf\n", "@pytest.mark.parametrize", '@skipIf(True, "off")\n@pytest.mark.parametrize'),
+    ],
+    ids=["importorskip", "skip-alias", "module-alias", "mark", "unittest-skipIf"],
+)
+def test_a_skip_imported_by_name_is_an_item(trees: tuple[Path, Path], imports: str, old: str, new: str) -> None:
+    """A skip is found through the name it was imported as."""
+    _edit(trees, "tests/test_grid.py", "import pytest\n", "import pytest\n" + imports)
+    _edit(trees, "tests/test_grid.py", old, new)
+    assert _items(trees) == ["skip-added: tests/test_grid.py::test_grid"]
+
+
+def test_a_call_named_like_a_skip_from_another_module_is_not_an_item(trees: tuple[Path, Path]) -> None:
+    """A name that is not pytest's or unittest's skip is not a skip, whatever it is called."""
+    _edit(trees, "tests/test_grid.py", "import pytest\n", "import pytest\nfrom itertools import islice as skip\n")
+    _edit(trees, "tests/test_grid.py", "    assert n > 0\n", "    assert n > 0\n    list(skip([n], 1))\n")
+    assert _items(trees) == []
+
+
+@pytest.mark.parametrize(
+    ("imports", "call"),
+    [("from pytest import raises", "raises"), ("import pytest as pt", "pt.raises")],
+    ids=["by-name", "module-alias"],
+)
+def test_a_removed_raises_imported_by_name_is_an_item(trees: tuple[Path, Path], imports: str, call: str) -> None:
+    """``pytest.raises`` counts as an assertion under the name it was imported as."""
+    body = f"{imports}\n\n\ndef test_r():\n    with {call}(ValueError):\n        raise ValueError\n"
+    for root in trees:
+        _write(root, "tests/test_r.py", body)
+    _edit(trees, "tests/test_r.py", f"    with {call}(ValueError):\n        raise ValueError\n", "    pass\n")
+    assert _items(trees) == ["assert-removed: tests/test_r.py::test_r"]
+
+
 def test_a_skip_added_to_an_existing_test_class_is_an_item(trees: tuple[Path, Path]) -> None:
     """A skip marker on a class the base branch has reaches every test in it."""
     _edit(trees, "tests/test_grid.py", "class TestSplit:", '@pytest.mark.skip(reason="later")\nclass TestSplit:')
@@ -427,6 +466,38 @@ def test_a_coverage_exclusion_added_beside_a_removed_noqa_is_an_item(trees: tupl
     """Suppressions are counted per kind: removing a noqa does not pay for a new pragma: no cover."""
     _write(trees[1], "src/pkg/__init__.py", "VALUE = 1\nif VALUE:  # pragma: no cover\n    VALUE = 2\n")
     assert _items(trees) == ["suppression-added: src/pkg/__init__.py"]
+
+
+@pytest.mark.parametrize(
+    "comment",
+    ["noqa: E501,F401", "noqa: F401", "noqa", "NOQA:E501 , F401"],
+    ids=["code-added", "code-swapped", "blanket", "spacing-and-case"],
+)
+def test_a_code_added_to_a_suppression_comment_is_an_item(trees: tuple[Path, Path], comment: str) -> None:
+    """Suppressions are counted per rule code: a new code, or a blanket noqa, is an item."""
+    _write(trees[1], "src/pkg/__init__.py", f"VALUE = 1  # {comment}\n")
+    assert _items(trees) == ["suppression-added: src/pkg/__init__.py"]
+
+
+def test_a_type_ignore_code_added_or_widened_is_an_item(trees: tuple[Path, Path]) -> None:
+    """A ``type: ignore`` gaining a code, or losing its codes, is an item; keeping them is not."""
+    for root in trees:
+        _write(root, "src/pkg/__init__.py", "VALUE = 1  # noqa: E501\nOTHER = 2  # type: ignore[assignment]\n")
+    assert _items(trees) == []
+    for comment, items in [
+        ("type:ignore[ assignment ]", []),
+        ("type: ignore[assignment, arg-type]", ["suppression-added: src/pkg/__init__.py"]),
+        ("type: ignore", ["suppression-added: src/pkg/__init__.py"]),
+    ]:
+        _write(trees[1], "src/pkg/__init__.py", f"VALUE = 1  # noqa: E501\nOTHER = 2  # {comment}\n")
+        assert _items(trees) == items, comment
+
+
+def test_a_code_removed_from_a_suppression_comment_is_not_an_item(trees: tuple[Path, Path]) -> None:
+    """Removing one of a comment's codes, or respelling them, is not an item."""
+    _write(trees[0], "src/pkg/__init__.py", "VALUE = 1  # noqa: E501, F401\n")
+    _write(trees[1], "src/pkg/__init__.py", "VALUE = 1  #noqa:e501\n")
+    assert _items(trees) == []
 
 
 RATCHET = '\n[tool.coverage-ratchet]\nbaseline = "tests/coverage_baseline.json"\nfloor = 95.0\n'
@@ -555,6 +626,36 @@ def test_a_removed_test_dependency_is_an_item(trees: tuple[Path, Path]) -> None:
     """A removed test dependency is an item."""
     _edit(trees, "pyproject.toml", ", \"h5py>=3.16; python_version < '3.15'\"", "")
     assert _items(trees) == ["dependency-removed: dev h5py"]
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "item"),
+    [
+        ('"pytest>=9"', "\"pytest>=9; python_version < '3.0'\"", "dev pytest"),
+        ("python_version < '3.15'", "python_version < '3.12'", "dev h5py"),
+        ("python_version < '3.15'", "python_version < '3.15' and sys_platform == 'win32'", "dev h5py"),
+    ],
+    ids=["marker-added", "marker-changed", "marker-narrowed"],
+)
+def test_a_narrowed_test_dependency_is_an_item(trees: tuple[Path, Path], old: str, new: str, item: str) -> None:
+    """A test dependency kept but given an environment marker it did not have is an item."""
+    _edit(trees, "pyproject.toml", old, new)
+    assert _items(trees) == [f"dependency-narrowed: {item}"]
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("; python_version < '3.15'", ""),
+        ("h5py>=3.16; python_version < '3.15'", 'h5py>=3.17 ;python_version<\\"3.15\\"'),
+        ('"pytest>=9"', '"pytest>=9", "pytest>=9.3; python_version >= \'3.14\'"'),
+    ],
+    ids=["marker-removed", "respelled", "marked-entry-beside-unmarked"],
+)
+def test_a_widened_or_respelled_test_dependency_is_not_an_item(trees: tuple[Path, Path], old: str, new: str) -> None:
+    """Dropping a marker, respelling it, or adding a marked entry beside an unmarked one is not an item."""
+    _edit(trees, "pyproject.toml", old, new)
+    assert _items(trees) == []
 
 
 # --- code changes ----------------------------------------------------------------------------------

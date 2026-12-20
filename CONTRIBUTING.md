@@ -133,13 +133,14 @@ submitting a pull request—this guide will help you get started.
     The **Spec changes** check (`scripts/spec_check.py`) enforces the first step. It compares the
     pull request with `main` and lists every way it weakens the checks: a removed or renamed test,
     a removed assertion or parametrized case, an added skip or xfail, a loosened tolerance, an added
-    `# noqa`, `# type: ignore`, `# pyright: ignore` or `# pragma: no cover` comment, a lowered
-    entry of the coverage baseline, a changed checker setting
+    `# noqa`, `# type: ignore`, `# pyright: ignore` or `# pragma: no cover` comment (or a rule code
+    added to one), a lowered entry of the coverage baseline, a changed checker setting
     (`[tool.pytest]`, `[tool.coverage]`, `[tool.ruff]`, ... in `pyproject.toml`, the pre-commit
-    configuration, the workflows; version pins excepted) or a package removed from a dependency
-    group. The check fails if any of these is not declared in the record, if the record declares
-    something the pull request does not do, if the pull request also changes code, or if it edits
-    or removes an entry already on `main`. An entry names the item exactly as the check prints it:
+    configuration, the workflows; version pins excepted), or a package removed from a dependency
+    group or given a narrower environment marker. The check fails if any of these is not declared
+    in the record, if the record declares something the pull request does not do, if the pull
+    request also changes code, or if it edits or removes an entry already on `main`. An entry names
+    the item exactly as the check prints it:
 
     ```toml
     [[change]]
