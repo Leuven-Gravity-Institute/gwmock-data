@@ -23,15 +23,17 @@ Items, by kind:
     functions whose name starts with ``assert``, and ``pytest.raises``/``pytest.warns``. Names are
     followed through the file's imports, so ``from pytest import raises`` counts too. An assertion
     that holds whatever the code does is not counted, so replacing one with it is an item:
-    ``assert True`` or another true constant, a non-empty tuple (``assert (x, "message")``),
+    ``assert True`` or another true constant, a tuple, list, set or dict display with an element
+    that is not unpacked (``assert (x, "message")``; ``assert [*values]`` still counts),
     ``not`` of a false constant, ``or`` with such an operand, the same name or constant on both
     sides (``assert x is x``; ``x == x`` too, which a test of NaN would also be; an attribute or
     subscript read twice still counts), a truth helper given such a value (``assertTrue(True)``),
     and an equality helper (``assertEqual``, ``assert_allclose``, ``assert_frame_equal``, ...)
     given equal constants or the same name twice (``assert_allclose(a, a)``), positionally or by
-    keyword. Helpers are judged only as unittest's (called on ``self``) or numpy's or pandas' (as
-    imported); ``assertIs`` only by identity. Other ``assert*`` calls, such as a mock's
-    ``assert_called_with(1)``, always count.
+    keyword, unless ``equal_nan`` is anything but ``True``. Helpers are judged only as unittest's
+    (called on ``self``) or numpy's or pandas' (as imported, and not also bound by the module
+    itself, as a ``def`` or an assignment would); ``assertIs`` only by identity. Other ``assert*``
+    calls, such as a mock's ``assert_called_with(1)``, always count.
 ``cases-removed: <file>::<test>``
     A ``pytest.mark.parametrize`` list of a test (positional or ``argvalues=``) has fewer cases.
 ``skip-added: <file>::<function>``
@@ -60,8 +62,9 @@ Items, by kind:
     ``scripts/coverage_ratchet.py``) was lowered, or removed while its source file remains.
 ``checker-changed: <file>``
     A check script named by ``checkers`` (this script, the coverage ratchet, ...), or a module
-    beside it that it imports (followed in turn, with the packages it is in), changed or was
-    removed. Only ``import`` statements are followed, not ``importlib`` or ``exec``. Python files are compared by syntax tree, so comments and formatting do not count; a
+    beside it that it imports (followed in turn, with the packages it is in; a package shadows a
+    module of the same name), changed or was removed. Only ``import`` statements are followed, not
+    ``importlib`` or ``exec``. Python files are compared by syntax tree, so comments and formatting do not count; a
     script the base branch does not have yet can be added. A pull request is always judged by the
     base branch's copy of this script, so the item is what keeps a change to it from altering the
     checks of later pull requests unannounced.
@@ -339,6 +342,21 @@ def _imported_names(tree: ast.Module) -> dict[str, list[list[str]]]:
     return names
 
 
+def _locally_bound(tree: ast.Module) -> set[str]:
+    """The names a module binds other than by importing them."""
+    bound = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            bound.add(node.name)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del):
+            bound.add(node.id)
+        elif isinstance(node, ast.arg):
+            bound.add(node.arg)
+        elif isinstance(node, ast.ExceptHandler | ast.MatchAs | ast.MatchStar) and node.name:
+            bound.add(node.name)
+    return bound
+
+
 _NO_VALUE = object()
 
 
@@ -369,7 +387,11 @@ def _same(a: ast.AST, b: ast.AST) -> bool:
 def _always(node: ast.AST, *, true: bool) -> bool:
     """Whether *node* is true (or false) whatever the code under test does."""
     if isinstance(node, ast.Tuple | ast.List | ast.Set | ast.Dict):
-        return bool(node.keys if isinstance(node, ast.Dict) else node.elts) == true
+        # An unpacked part (``*values``, ``**values``) may be empty, so only the others make it true.
+        parts = node.keys if isinstance(node, ast.Dict) else node.elts
+        if true:
+            return any(part is not None and not isinstance(part, ast.Starred) for part in parts)
+        return not parts
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
         return _always(node.operand, true=not true)
     if isinstance(node, ast.BoolOp):
@@ -449,6 +471,9 @@ def _vacuous_call(name: list[str], node: ast.Call) -> bool:
     second = _argument(node, 1, _SECOND_ARGUMENT)
     if helper not in _EQUALITY_ASSERTS or first is None or second is None:
         return False
+    # equal_nan=False makes the same array fail against itself when it holds a NaN.
+    if any(keyword.arg == "equal_nan" and _literal(keyword.value) is not True for keyword in node.keywords):
+        return False
     values = _literal(first), _literal(second)
     if helper == "assertIs":
         equal = values[0] is values[1] and type(values[0]) in (type(None), bool)
@@ -460,10 +485,11 @@ def _vacuous_call(name: list[str], node: ast.Call) -> bool:
 class _TestScan(ast.NodeVisitor):
     """Collect, per function, its assertions, parametrize cases, skips and tolerances."""
 
-    def __init__(self, imported: dict[str, list[list[str]]] | None = None) -> None:
+    def __init__(self, imported: dict[str, list[list[str]]] | None = None, bound: set[str] | None = None) -> None:
         self.functions: dict[str, _Function] = {"<module>": _Function()}
         self._stack: list[str] = []
         self._imported = imported or {}
+        self._bound = bound or set()
 
     def _resolve(self, node: ast.AST) -> list[list[str]]:
         """Every dotted name *node* may stand for.
@@ -478,6 +504,15 @@ class _TestScan(ast.NodeVisitor):
         if not parts:
             return []
         return [parts, *([*bound, *parts[1:]] for bound in self._imported.get(parts[0], []))]
+
+    def _judged(self, func: ast.AST, names: list[list[str]]) -> list[list[str]]:
+        """The meanings of a called name that may judge it unable to fail.
+
+        A name the module also binds itself (a ``def``, an assignment, an argument) may not be the
+        imported helper when called, so only its name as written is judged then.
+        """
+        parts = _dotted(func)
+        return names[:1] if parts and parts[0] in self._bound else names
 
     def _key(self) -> str:
         return ".".join(self._stack) or "<module>"
@@ -530,7 +565,7 @@ class _TestScan(ast.NodeVisitor):
             names = self._resolve(node.func)
             if any(name[-2:] in (["pytest", "raises"], ["pytest", "warns"]) for name in names) or (
                 any(name[-1].startswith("assert") for name in names)
-                and not any(_vacuous_call(name, node) for name in names)
+                and not any(_vacuous_call(name, node) for name in self._judged(node.func, names))
             ):
                 function.asserts += 1
             tolerances = [k for k in node.keywords if k.arg in _TOLERANCE_KEYWORDS]
@@ -560,7 +595,7 @@ class _TestScan(ast.NodeVisitor):
 def scan_tests(path: Path, label: str) -> _TestScan:
     """Scan one Python file under the test directories."""
     tree = _parse(path, label)
-    scan = _TestScan(_imported_names(tree))
+    scan = _TestScan(_imported_names(tree), _locally_bound(tree))
     scan.visit(tree)
     return scan
 
@@ -856,7 +891,10 @@ def _local_imports(path: Path, top: Path) -> set[Path]:
             package = path.parents[node.level - 1] if node.level else top
             module = package.joinpath(*(node.module or "").split(".")) if node.module else package
             stems += [module, *(module / alias.name for alias in node.names)]
-    candidates = {p for stem in stems for p in (stem.with_suffix(".py"), stem / "__init__.py")}
+    # A package shadows a module of the same name: ``import a`` runs a/__init__.py, never a.py.
+    candidates = {
+        stem / "__init__.py" if (stem / "__init__.py").is_file() else stem.with_suffix(".py") for stem in stems
+    }
     candidates |= {package / "__init__.py" for stem in stems for package in stem.parents}
     return {p for p in candidates if p.is_file() and p.is_relative_to(top)}
 
@@ -1002,7 +1040,8 @@ def refuse_outside_links(root: Path, config: dict) -> None:
     """Raise :class:`UsageError` if a path the check reads under *root* is a link to outside it.
 
     The paths read are the source and test directories, ``pyproject.toml``, the record, the
-    watched files and the check scripts with the modules beside them; anything else in the checkout (a virtual environment, say) is not looked at.
+    watched files and the check scripts with everything in their directories; anything else in the
+    checkout (a virtual environment, say) is not looked at.
     """
     top = root.resolve()
     paths = [root / "pyproject.toml", root / config["record"]]
@@ -1012,7 +1051,10 @@ def refuse_outside_links(root: Path, config: dict) -> None:
         paths += sorted(root.glob(pattern))
     for pattern in config["checkers"]:
         for checker in sorted(root.glob(pattern)):
-            paths += [checker, *sorted(checker.parent.rglob("*.py"))]
+            paths.append(checker)
+            # Every entry beside it, links to directories included (os.walk lists but does not enter them).
+            for parent, names, files in os.walk(checker.parent):
+                paths += [Path(parent, entry) for entry in (*names, *files)]
     for name in (*config["src"], *config["tests"]):
         directory = root / name
         paths.append(directory)

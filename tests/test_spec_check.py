@@ -163,6 +163,7 @@ def test_a_replaced_or_added_assertion_is_not_an_item(trees: tuple[Path, Path]) 
         ("assert self is not None", "self.assertTrue(expr=True)", "TestSplit.test_split"),
         ("assert self is not None", "self.assertIs(None, None)", "TestSplit.test_split"),
         ("assert self is not None", "self.assertIs(self, self)", "TestSplit.test_split"),
+        ("    assert n > 0\n", "    assert [1, *n]\n", "test_grid"),
     ],
     ids=[
         "true",
@@ -178,6 +179,7 @@ def test_a_replaced_or_added_assertion_is_not_an_item(trees: tuple[Path, Path]) 
         "keyword-truth",
         "same-singleton",
         "same-object",
+        "unpacked-with-element",
     ],
 )
 def test_an_assertion_replaced_by_one_that_cannot_fail_is_an_item(
@@ -198,8 +200,22 @@ def test_an_assertion_replaced_by_one_that_cannot_fail_is_an_item(
         "    assert ()\n",
         "    assert n[0] == n[0]\n",
         "    assert n.real == n.real\n",
+        "    assert [*n]\n",
+        "    assert (*n,)\n",
+        "    assert {**n}\n",
     ],
-    ids=["parenthesised", "or-of-conditions", "same-calls", "mixed", "empty-tuple", "same-subscript", "same-attribute"],
+    ids=[
+        "parenthesised",
+        "or-of-conditions",
+        "same-calls",
+        "mixed",
+        "empty-tuple",
+        "same-subscript",
+        "same-attribute",
+        "unpacked-list",
+        "unpacked-tuple",
+        "unpacked-dict",
+    ],
 )
 def test_an_assertion_that_can_fail_still_counts(trees: tuple[Path, Path], new: str) -> None:
     """Parentheses, calls compared with themselves and conditions that can be false still count."""
@@ -227,6 +243,32 @@ def test_an_assert_helper_that_can_fail_still_counts(trees: tuple[Path, Path], c
         _write(root, "tests/test_mock.py", f"def test_mock(mock, n, self):\n    {call}\n    assert n\n")
     _write(trees[1], "tests/test_mock.py", "def test_mock(mock, n, self):\n    assert n\n")
     assert _items(trees) == ["assert-removed: tests/test_mock.py::test_mock"]
+
+
+@pytest.mark.parametrize(
+    ("header", "call", "items"),
+    [
+        ("import numpy as np\n", "np.testing.assert_allclose(n, n, equal_nan=False)", ["assert-removed"]),
+        ("import numpy as np\n", "np.testing.assert_allclose(n, n, equal_nan=True)", []),
+        (
+            "from numpy.testing import assert_allclose\n\n\ndef assert_allclose(a, b):\n    pass\n",
+            "assert_allclose(n, n)",
+            ["assert-removed"],
+        ),
+        ("import numpy as np\n\nnp = object()\n", "np.testing.assert_allclose(n, n)", ["assert-removed"]),
+        ("import numpy.testing as npt\n", "npt.assert_allclose(n, n)", []),
+    ],
+    ids=["equal-nan-false", "equal-nan-true", "local-helper", "rebound-module", "imported-alias"],
+)
+def test_an_imported_helper_counts_unless_it_cannot_fail(
+    trees: tuple[Path, Path], header: str, call: str, items: list[str]
+) -> None:
+    """A NaN-rejecting comparison, or a helper the module defines itself, can fail, so removing it is an item."""
+    body = f"\n\ndef test_helper(n):\n    {call}\n    assert n\n"
+    for root in trees:
+        _write(root, "tests/test_helper.py", header + body)
+    _write(trees[1], "tests/test_helper.py", header + body.replace(f"    {call}\n", ""))
+    assert _items(trees) == [f"{item}: tests/test_helper.py::test_helper" for item in items]
 
 
 def test_an_assertion_that_could_not_fail_can_be_removed(trees: tuple[Path, Path]) -> None:
@@ -825,6 +867,34 @@ def test_a_changed_package_initializer_a_checker_imports_is_an_item(trees: tuple
         _write(root, "scripts/pkg/helper.py", CHECKER)
     _write(trees[1], "scripts/pkg/__init__.py", CHECKER.replace("value > 0", "value >= 0"))
     assert _items(trees) == ["checker-changed: scripts/pkg/__init__.py"]
+
+
+@pytest.mark.parametrize(
+    ("changed", "items"),
+    [("scripts/pkg.py", []), ("scripts/pkg/__init__.py", ["checker-changed: scripts/pkg/__init__.py"])],
+    ids=["shadowed-module", "package"],
+)
+def test_a_package_shadows_a_module_of_the_same_name(trees: tuple[Path, Path], changed: str, items: list[str]) -> None:
+    """``import pkg`` runs pkg/__init__.py, never pkg.py beside it, so only the package is followed."""
+    for root in trees:
+        _write(root, "scripts/base_tests.py", "import pkg\n")
+        _write(root, "scripts/pkg.py", CHECKER)
+        _write(root, "scripts/pkg/__init__.py", CHECKER)
+    _write(trees[1], changed, CHECKER.replace("value > 0", "value >= 0"))
+    assert _items(trees) == items
+
+
+def test_main_refuses_a_linked_package_beside_a_checker(
+    trees: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A package directory beside a check script linked to outside the checkout is refused."""
+    base, head = trees
+    for root in trees:
+        _write(root, "scripts/base_tests.py", "import pkg.helper\n")
+    _write(base, "scripts/pkg/helper.py", CHECKER)
+    (head / "scripts/pkg").symlink_to(base / "scripts/pkg")
+    assert spec_check.main(["--base", str(base), "--head", str(head)]) == 2
+    assert "scripts/pkg is a link to outside the checkout" in capsys.readouterr().err
 
 
 def test_an_impossible_relative_import_in_a_checker_is_ignored(trees: tuple[Path, Path]) -> None:
