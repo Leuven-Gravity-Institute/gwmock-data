@@ -23,14 +23,14 @@ def _close(a, b):
 @pytest.mark.parametrize("n", [1, 2, 3])
 def test_grid(n):
     assert n > 0
-    np.testing.assert_allclose(n, n, atol=0.0)
+    np.testing.assert_allclose(n, int(n), atol=0.0)
     with pytest.raises(ValueError):
         raise ValueError
 
 
 class TestSplit:
     def test_split(self):
-        assert 1 == 1
+        assert self is not None
 """
 
 PYPROJECT = """\
@@ -104,7 +104,7 @@ def test_an_unchanged_tree_has_no_items(trees: tuple[Path, Path]) -> None:
 
 def test_a_removed_test_is_an_item(trees: tuple[Path, Path]) -> None:
     """A removed test is an item."""
-    _edit(trees, "tests/test_grid.py", "    def test_split(self):\n        assert 1 == 1\n", "    pass\n")
+    _edit(trees, "tests/test_grid.py", "    def test_split(self):\n        assert self is not None\n", "    pass\n")
     assert _items(trees) == ["test-removed: tests/test_grid.py::TestSplit.test_split"]
 
 
@@ -129,7 +129,7 @@ def test_a_deleted_test_file_lists_each_of_its_tests(trees: tuple[Path, Path]) -
     ("old", "new"),
     [
         ("    assert n > 0\n", ""),
-        ("    np.testing.assert_allclose(n, n, atol=0.0)\n", ""),
+        ("    np.testing.assert_allclose(n, int(n), atol=0.0)\n", ""),
         ("    with pytest.raises(ValueError):\n        raise ValueError\n", ""),
     ],
     ids=["assert", "assert-call", "raises"],
@@ -149,7 +149,7 @@ def test_a_replaced_or_added_assertion_is_not_an_item(trees: tuple[Path, Path]) 
 
 def test_a_tolerance_removed_with_its_assertion_is_part_of_that_item(trees: tuple[Path, Path]) -> None:
     """Removing an assertion that carried a tolerance gives one item, not one per tolerance."""
-    _edit(trees, "tests/test_grid.py", "    np.testing.assert_allclose(n, n, atol=0.0)\n", "")
+    _edit(trees, "tests/test_grid.py", "    np.testing.assert_allclose(n, int(n), atol=0.0)\n", "")
     assert _items(trees) == ["assert-removed: tests/test_grid.py::test_grid"]
 
 
