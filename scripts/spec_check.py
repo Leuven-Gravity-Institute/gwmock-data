@@ -25,9 +25,11 @@ Items, by kind:
     that holds whatever the code does is not counted, so replacing one with it is an item:
     ``assert True`` or another true constant, a non-empty tuple (``assert (x, "message")``),
     ``not`` of a false constant, ``or`` with such an operand, two identical sides without calls
-    (``assert x is x``; ``x == x`` too, which a test of NaN would also be), and an ``assert*``
-    call whose arguments are all constants (``assertTrue(True)``) or whose first two are identical
-    without calls (``assert_allclose(a, a)``).
+    (``assert x is x``; ``x == x`` too, which a test of NaN would also be), a truth helper given
+    such a value (``assertTrue(True)``), and an equality helper (``assertEqual``,
+    ``assert_allclose``, ``assert_frame_equal``, ...) given two equal constants or the same
+    argument twice without calls (``assert_allclose(a, a)``). Other ``assert*`` calls, such as a
+    mock's ``assert_called_with(1)``, always count.
 ``cases-removed: <file>::<test>``
     A ``pytest.mark.parametrize`` list of a test (positional or ``argvalues=``) has fewer cases.
 ``skip-added: <file>::<function>``
@@ -376,15 +378,54 @@ def _always(node: ast.AST, *, true: bool) -> bool:
     return value is not _NO_VALUE and bool(value) == true
 
 
-def _vacuous_call(node: ast.Call) -> bool:
-    """Whether an ``assert*`` call cannot fail: constant arguments, or the same first two."""
+#: ``assert*`` helpers that check one value's truth, with the truth they require.
+_TRUTH_ASSERTS = {"assertTrue": True, "assert_": True, "assertFalse": False}
+
+#: ``assert*`` helpers that compare their first two arguments for (near) equality or order.
+_EQUALITY_ASSERTS = frozenset(
+    {
+        "assertEqual",
+        "assertEquals",
+        "assertIs",
+        "assertAlmostEqual",
+        "assertLessEqual",
+        "assertGreaterEqual",
+        "assertCountEqual",
+        "assertSequenceEqual",
+        "assertListEqual",
+        "assertTupleEqual",
+        "assertSetEqual",
+        "assertDictEqual",
+        "assertMultiLineEqual",
+        "assert_equal",
+        "assert_array_equal",
+        "assert_allclose",
+        "assert_almost_equal",
+        "assert_array_almost_equal",
+        "assert_approx_equal",
+        "assert_array_almost_equal_nulp",
+        "assert_frame_equal",
+        "assert_series_equal",
+        "assert_index_equal",
+    }
+)
+
+
+def _vacuous_call(name: str, node: ast.Call) -> bool:
+    """Whether a truth or equality ``assert*`` helper cannot fail.
+
+    Only the helpers named above are judged, since others (a mock's ``assert_called_with(1)``)
+    compare their arguments with something else.
+    """
     args = node.args
-    if not args or any(isinstance(arg, ast.Starred) for arg in args):
+    if any(isinstance(arg, ast.Starred) for arg in args):
         return False
-    if all(_literal(arg) is not _NO_VALUE for arg in args):
-        return True
-    first, *rest = args
-    return bool(rest) and _same(first, rest[0])
+    if name in _TRUTH_ASSERTS:
+        return bool(args) and _always(args[0], true=_TRUTH_ASSERTS[name])
+    if name in _EQUALITY_ASSERTS and len(args) > 1:
+        first, second = _literal(args[0]), _literal(args[1])
+        return (first is not _NO_VALUE and second is not _NO_VALUE and first == second) or _same(args[0], args[1])
+    return False
 
 
 class _TestScan(ast.NodeVisitor):
@@ -459,7 +500,8 @@ class _TestScan(ast.NodeVisitor):
             function = self._current()
             names = self._resolve(node.func)
             if any(name[-2:] in (["pytest", "raises"], ["pytest", "warns"]) for name in names) or (
-                any(name[-1].startswith("assert") for name in names) and not _vacuous_call(node)
+                any(name[-1].startswith("assert") for name in names)
+                and not any(_vacuous_call(name[-1], node) for name in names)
             ):
                 function.asserts += 1
             tolerances = [k for k in node.keywords if k.arg in _TOLERANCE_KEYWORDS]

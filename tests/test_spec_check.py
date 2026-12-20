@@ -157,8 +157,9 @@ def test_a_replaced_or_added_assertion_is_not_an_item(trees: tuple[Path, Path]) 
         ("    assert n > 0\n", "    assert n is n\n", "test_grid"),
         ("int(n), atol=0.0)", "n, atol=0.0)", "test_grid"),
         ("assert self is not None", "self.assertTrue(True)", "TestSplit.test_split"),
+        ("assert self is not None", "self.assertEqual(1, 1)", "TestSplit.test_split"),
     ],
-    ids=["true", "tuple", "or-true", "not-none", "same-sides", "same-arguments", "literal-arguments"],
+    ids=["true", "tuple", "or-true", "not-none", "same-sides", "same-arguments", "true-helper", "equal-constants"],
 )
 def test_an_assertion_replaced_by_one_that_cannot_fail_is_an_item(
     trees: tuple[Path, Path], old: str, new: str, where: str
@@ -183,6 +184,17 @@ def test_an_assertion_that_can_fail_still_counts(trees: tuple[Path, Path], new: 
     """Parentheses, calls compared with themselves and conditions that can be false still count."""
     _edit(trees, "tests/test_grid.py", "    assert n > 0\n", new)
     assert _items(trees) == []
+
+
+@pytest.mark.parametrize(
+    "call", ["mock.assert_called_once_with(1)", "mock.assert_called_with(n, n)", "self.assertFalse(True)"]
+)
+def test_an_assert_helper_that_can_fail_still_counts(trees: tuple[Path, Path], call: str) -> None:
+    """A mock's call check compares with the calls made, not its arguments, so removing one is an item."""
+    for root in trees:
+        _write(root, "tests/test_mock.py", f"def test_mock(mock, n, self):\n    {call}\n    assert n\n")
+    _write(trees[1], "tests/test_mock.py", "def test_mock(mock, n, self):\n    assert n\n")
+    assert _items(trees) == ["assert-removed: tests/test_mock.py::test_mock"]
 
 
 def test_an_assertion_that_could_not_fail_can_be_removed(trees: tuple[Path, Path]) -> None:
