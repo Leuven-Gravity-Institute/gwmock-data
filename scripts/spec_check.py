@@ -21,7 +21,20 @@ Items, by kind:
 ``assert-removed: <file>::<function>``
     A function under the test directories has fewer assertions: ``assert`` statements, calls to
     functions whose name starts with ``assert``, and ``pytest.raises``/``pytest.warns``. Names are
-    followed through the file's imports, so ``from pytest import raises`` counts too.
+    followed through the file's imports, so ``from pytest import raises`` counts too. An assertion
+    that holds whatever the code does is not counted, so replacing one with it is an item:
+    ``assert True`` or another true constant, a tuple, list, set or dict display with an element
+    that is not unpacked (``assert (x, "message")``; ``assert [*values]`` still counts),
+    ``not`` of a false constant, ``or`` with such an operand, the same name or constant on both
+    sides (``assert x is x``; ``x == x`` too, which a test of NaN would also be; an attribute or
+    subscript read twice still counts), a truth helper given such a value (``assertTrue(True)``),
+    and an equality helper (``assertEqual``, ``assert_allclose``, ``assert_frame_equal``, ...)
+    given equal constants or the same name twice (``assert_allclose(a, a)``), positionally or by
+    keyword, unless ``equal_nan`` is anything but ``True``. Helpers are judged only as unittest's
+    (called on ``self``) or numpy's or pandas' (as imported, and not bound otherwise where the call
+    reads the name, by Python's scopes; a comprehension's variable counts as its function's);
+    ``assertIs`` only by identity. Other ``assert*`` calls, such as a mock's
+    ``assert_called_with(1)``, always count.
 ``cases-removed: <file>::<test>``
     A ``pytest.mark.parametrize`` list of a test (positional or ``argvalues=``) has fewer cases.
 ``skip-added: <file>::<function>``
@@ -48,6 +61,14 @@ Items, by kind:
 ``coverage-lowered: <file>``
     An entry of the coverage baseline named by ``[tool.coverage-ratchet]`` (see
     ``scripts/coverage_ratchet.py``) was lowered, or removed while its source file remains.
+``checker-changed: <file>``
+    A check script named by ``checkers`` (this script, the coverage ratchet, ...), or a module
+    beside it that it imports (followed in turn, with the packages it is in; a package shadows a
+    module of the same name), changed or was removed. Only ``import`` statements are followed, not
+    ``importlib`` or ``exec``. Python files are compared by syntax tree, so comments and formatting do not count; a
+    script the base branch does not have yet can be added. A pull request is always judged by the
+    base branch's copy of this script, so the item is what keeps a change to it from altering the
+    checks of later pull requests unannounced.
 ``setting-changed: pyproject.toml [<table>]``
     A checker table present on the base branch (pytest, coverage, ruff, ...) changed or was removed.
 ``setting-changed: <file>``
@@ -72,6 +93,7 @@ change how it is judged:
     record = "tests/spec_changes.toml"  # the spec-change record
     settings = ["tool.pytest", "tool.coverage", "tool.ruff"]  # checker tables in pyproject.toml
     files = [".pre-commit-config.yaml", ".github/workflows/*.yml"]  # watched configuration files
+    checkers = ["scripts/spec_check.py"]  # check scripts, compared by syntax tree
     dependencies = ["dependency-groups", "project.optional-dependencies"]
 
 The record is a TOML file with one ``[[change]]`` table per declared item:
@@ -101,6 +123,7 @@ import json
 import math
 import os
 import re
+import symtable
 import sys
 import tokenize
 import tomllib
@@ -122,10 +145,11 @@ DEFAULT_CONFIG: dict[str, object] = {
         "tool.spec-check",
     ],
     "files": [".pre-commit-config.yaml", ".github/workflows/*.yml", ".github/workflows/*.yaml"],
+    "checkers": ["scripts/spec_check.py", "scripts/base_tests.py", "scripts/coverage_ratchet.py"],
     "dependencies": ["dependency-groups", "project.optional-dependencies"],
 }
 
-_LIST_KEYS = ("src", "tests", "settings", "files", "dependencies")
+_LIST_KEYS = ("src", "tests", "settings", "files", "checkers", "dependencies")
 
 #: Names of pytest/unittest attributes that skip or expect failure.
 _SKIPS = frozenset({"skip", "skipif", "xfail", "importorskip", "skipIf", "skipUnless", "expectedFailure"})
@@ -320,13 +344,206 @@ def _imported_names(tree: ast.Module) -> dict[str, list[list[str]]]:
     return names
 
 
+def _module_bindings(tree: ast.Module) -> set[str]:
+    """The names a module binds at its top level other than by importing them.
+
+    That is the ``def`` and ``class`` names, and every name stored, deleted, caught or matched outside
+    the bodies of its functions, classes and lambdas (their defaults and decorators included, as they
+    run at the top level). A comprehension's own variables are not counted, its ``:=`` targets are.
+    ``x = x`` keeps what ``x`` was and binds nothing.
+    """
+    bound = set()
+    pending: list[ast.AST] = [tree]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda):
+            if not isinstance(node, ast.Lambda):
+                bound.add(node.name)
+                pending += node.decorator_list
+            if isinstance(node, ast.ClassDef):
+                pending += [*node.bases, *node.keywords]
+            else:
+                pending += [*node.args.defaults, *(d for d in node.args.kw_defaults if d)]
+            continue
+        if isinstance(node, ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp):
+            bound |= {n.target.id for n in ast.walk(node) if isinstance(n, ast.NamedExpr)}
+            continue
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Name)
+            and node.targets[0].id == node.value.id
+        ):
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del):
+            bound.add(node.id)
+        elif isinstance(node, ast.ExceptHandler | ast.MatchAs | ast.MatchStar) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            bound.add(node.rest)
+        pending += ast.iter_child_nodes(node)
+    return bound
+
+
+def _symbol_table(source: bytes, label: str) -> symtable.SymbolTable | None:
+    """The module's symbol table, or ``None`` when Python cannot build it."""
+    try:
+        return symtable.symtable(source.decode(), label, "exec")
+    except (SyntaxError, UnicodeDecodeError, ValueError):
+        return None
+
+
+def _assigned_as_global(table: symtable.SymbolTable) -> set[str]:
+    """The names a function in *table* declares ``global`` and binds."""
+    names = {s.get_name() for s in table.get_symbols() if s.is_declared_global() and s.is_assigned()}
+    for child in table.get_children():
+        names |= _assigned_as_global(child)
+    return names
+
+
+_NO_VALUE = object()
+
+
+def _literal(node: ast.AST) -> object:
+    """The value of a constant expression, or ``_NO_VALUE`` when it is not one."""
+    try:
+        return ast.literal_eval(node)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return _NO_VALUE
+
+
+def _without_calls(node: ast.AST) -> bool:
+    return not any(
+        isinstance(n, ast.Call | ast.Await | ast.Yield | ast.YieldFrom | ast.NamedExpr) for n in ast.walk(node)
+    )
+
+
+def _same(a: ast.AST, b: ast.AST) -> bool:
+    """Whether two expressions are the same name or constant, so they evaluate to the same object.
+
+    An attribute or subscript read twice may give two different values (a property, a custom
+    ``__getitem__``), so it is never the same.
+    """
+    plain = all(isinstance(n, ast.Name | ast.Constant | ast.expr_context) for n in ast.walk(a))
+    return plain and ast.dump(a) == ast.dump(b)
+
+
+def _always(node: ast.AST, *, true: bool) -> bool:
+    """Whether *node* is true (or false) whatever the code under test does."""
+    if isinstance(node, ast.Tuple | ast.List | ast.Set | ast.Dict):
+        # An unpacked part (``*values``, ``**values``) may be empty, so only the others make it true.
+        parts = node.keys if isinstance(node, ast.Dict) else node.elts
+        if true:
+            return any(part is not None and not isinstance(part, ast.Starred) for part in parts)
+        return not parts
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        return _always(node.operand, true=not true)
+    if isinstance(node, ast.BoolOp):
+        combine = any if isinstance(node.op, ast.Or) == true else all
+        return combine(_always(value, true=true) for value in node.values)
+    if (
+        true
+        and isinstance(node, ast.Compare)
+        and len(node.ops) == 1
+        and isinstance(node.ops[0], ast.Eq | ast.Is | ast.LtE | ast.GtE)
+    ):
+        return _same(node.left, node.comparators[0])
+    value = _literal(node)
+    return value is not _NO_VALUE and bool(value) == true
+
+
+#: unittest's helpers (called on ``self``) and numpy's and pandas' helpers that check one value's
+#: truth, with the truth they require.
+_TRUTH_ASSERTS = {"assertTrue": True, "assert_": True, "assertFalse": False}
+
+#: The same for helpers that compare their first two arguments for (near) equality or order.
+_EQUALITY_ASSERTS = frozenset(
+    {
+        "assertEqual",
+        "assertEquals",
+        "assertIs",
+        "assertAlmostEqual",
+        "assertLessEqual",
+        "assertGreaterEqual",
+        "assertCountEqual",
+        "assertSequenceEqual",
+        "assertListEqual",
+        "assertTupleEqual",
+        "assertSetEqual",
+        "assertDictEqual",
+        "assertMultiLineEqual",
+        "assert_equal",
+        "assert_array_equal",
+        "assert_allclose",
+        "assert_almost_equal",
+        "assert_array_almost_equal",
+        "assert_approx_equal",
+        "assert_array_almost_equal_nulp",
+        "assert_frame_equal",
+        "assert_series_equal",
+        "assert_index_equal",
+    }
+)
+
+#: The names these helpers give their first and second argument.
+_FIRST_ARGUMENT = ("expr", "expr1", "first", "actual", "x", "a", "seq1", "list1", "tuple1", "set1", "d1", "left", "val")
+_SECOND_ARGUMENT = ("expr2", "second", "desired", "y", "b", "seq2", "list2", "tuple2", "set2", "d2", "right")
+
+
+def _argument(node: ast.Call, position: int, names: tuple[str, ...]) -> ast.expr | None:
+    """The argument at *position*, given positionally or by one of *names*."""
+    if position < len(node.args):
+        return node.args[position]
+    return next((keyword.value for keyword in node.keywords if keyword.arg in names), None)
+
+
+def _vacuous_call(name: list[str], node: ast.Call) -> bool:
+    """Whether a truth or equality helper called as *name* cannot fail.
+
+    Only those helpers are judged, and only as unittest's (``self.assertEqual``) or numpy's or
+    pandas' (as imported): other ``assert*`` calls, such as a mock's ``assert_called_with(1)``,
+    compare their arguments with something else.
+    """
+    helper = name[-1]
+    if name[:-1] != ["self"] and name[0] not in ("numpy", "pandas"):
+        return False
+    if any(isinstance(arg, ast.Starred) for arg in node.args) or any(k.arg is None for k in node.keywords):
+        return False
+    first = _argument(node, 0, _FIRST_ARGUMENT)
+    if helper in _TRUTH_ASSERTS:
+        return first is not None and _always(first, true=_TRUTH_ASSERTS[helper])
+    second = _argument(node, 1, _SECOND_ARGUMENT)
+    if helper not in _EQUALITY_ASSERTS or first is None or second is None:
+        return False
+    # equal_nan=False makes the same array fail against itself when it holds a NaN.
+    if any(keyword.arg == "equal_nan" and _literal(keyword.value) is not True for keyword in node.keywords):
+        return False
+    values = _literal(first), _literal(second)
+    if helper == "assertIs":
+        equal = values[0] is values[1] and type(values[0]) in (type(None), bool)
+    else:
+        equal = _NO_VALUE not in values and values[0] == values[1]
+    return equal or _same(first, second)
+
+
 class _TestScan(ast.NodeVisitor):
     """Collect, per function, its assertions, parametrize cases, skips and tolerances."""
 
-    def __init__(self, imported: dict[str, list[list[str]]] | None = None) -> None:
+    def __init__(
+        self,
+        imported: dict[str, list[list[str]]] | None = None,
+        bound: set[str] | None = None,
+        table: symtable.SymbolTable | None = None,
+    ) -> None:
         self.functions: dict[str, _Function] = {"<module>": _Function()}
         self._stack: list[str] = []
         self._imported = imported or {}
+        # The names the module binds other than by import, and Python's own scopes from the module's
+        # symbol table, innermost last (None where it has none to match the code).
+        self._bound = (bound or set()) | (_assigned_as_global(table) if table else set())
+        self._tables: list[symtable.SymbolTable | None] = [table]
+        self._used: set[int] = set()
 
     def _resolve(self, node: ast.AST) -> list[list[str]]:
         """Every dotted name *node* may stand for.
@@ -342,6 +559,63 @@ class _TestScan(ast.NodeVisitor):
             return []
         return [parts, *([*bound, *parts[1:]] for bound in self._imported.get(parts[0], []))]
 
+    def _judged(self, func: ast.AST, names: list[list[str]]) -> list[list[str]]:
+        """The meanings of a called name that may judge it unable to fail.
+
+        A name bound other than by import where the call reads it (by Python's scopes) may not be the
+        imported helper there, so only its name as written is judged then.
+        """
+        parts = _dotted(func)
+        return names[:1] if parts and self._shadowed(parts[0]) else names
+
+    def _shadowed(self, name: str) -> bool:
+        """Whether *name*, read here, may be something other than what the module imported."""
+        table = self._tables[-1]
+        if table is None:
+            return True
+        if table.get_type() != "module":
+            try:
+                symbol = table.lookup(name)
+            except KeyError:
+                return True
+            if not symbol.is_global():
+                # Local, an argument, a class attribute read in its body, or bound by an enclosing function.
+                return True
+            table = self._tables[0]
+            if table is None:
+                return True
+        try:
+            symbol = table.lookup(name)
+        except KeyError:
+            return name in self._bound
+        # An imported name also bound otherwise is told apart by the module's own bindings.
+        return name in self._bound or (symbol.is_assigned() and not symbol.is_imported())
+
+    def _scope(self, node: ast.AST, name: str) -> None:
+        """Visit *node* in the symbol table Python gives it (the enclosing one for an inlined comprehension).
+
+        Python 3.15 names an anonymous scope ``<lambda>`` where earlier versions name it ``lambda``.
+        """
+        parent = self._tables[-1]
+        children = parent.get_children() if parent else []
+        table = next(
+            (
+                c
+                for c in children
+                if c.get_name() in (name, f"<{name}>")
+                and c.get_lineno() == node.lineno
+                and c.get_id() not in self._used
+            ),
+            None,
+        )
+        if table is not None:
+            self._used.add(table.get_id())
+            if table.get_type() == "type parameters":
+                table = next((c for c in table.get_children() if c.get_name() == name), None)
+        elif isinstance(node, ast.ListComp | ast.SetComp | ast.DictComp):
+            table = parent
+        self._tables.append(table)
+
     def _key(self) -> str:
         return ".".join(self._stack) or "<module>"
 
@@ -350,6 +624,7 @@ class _TestScan(ast.NodeVisitor):
 
     def _enter(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> None:
         self._stack.append(node.name)
+        self._scope(node, node.name)
         function = self.functions.setdefault(".".join(self._stack), _Function())
         if not isinstance(node, ast.ClassDef):
             for decorator in node.decorator_list:
@@ -361,7 +636,29 @@ class _TestScan(ast.NodeVisitor):
                     if isinstance(values, ast.List | ast.Tuple):
                         function.cases += len(values.elts)
         self.generic_visit(node)
+        self._tables.pop()
         self._stack.pop()
+
+    def _nested(self, node: ast.Lambda | ast.GeneratorExp | ast.ListComp | ast.SetComp | ast.DictComp) -> None:
+        names = {ast.Lambda: "lambda", ast.GeneratorExp: "genexpr", ast.ListComp: "listcomp"}
+        self._scope(node, names.get(type(node), "setcomp" if isinstance(node, ast.SetComp) else "dictcomp"))
+        self.generic_visit(node)
+        self._tables.pop()
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        self._nested(node)
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+        self._nested(node)
+
+    def visit_ListComp(self, node: ast.ListComp) -> None:
+        self._nested(node)
+
+    def visit_SetComp(self, node: ast.SetComp) -> None:
+        self._nested(node)
+
+    def visit_DictComp(self, node: ast.DictComp) -> None:
+        self._nested(node)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._enter(node)
@@ -373,7 +670,7 @@ class _TestScan(ast.NodeVisitor):
         self._enter(node)
 
     def visit_Assert(self, node: ast.Assert) -> None:
-        if self._stack:
+        if self._stack and not _always(node.test, true=True):
             self._current().asserts += 1
         self.generic_visit(node)
 
@@ -390,9 +687,10 @@ class _TestScan(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         if self._stack:
             function = self._current()
-            if any(
-                name[-1].startswith("assert") or name[-2:] in (["pytest", "raises"], ["pytest", "warns"])
-                for name in self._resolve(node.func)
+            names = self._resolve(node.func)
+            if any(name[-2:] in (["pytest", "raises"], ["pytest", "warns"]) for name in names) or (
+                any(name[-1].startswith("assert") for name in names)
+                and not any(_vacuous_call(name, node) for name in self._judged(node.func, names))
             ):
                 function.asserts += 1
             tolerances = [k for k in node.keywords if k.arg in _TOLERANCE_KEYWORDS]
@@ -422,7 +720,7 @@ class _TestScan(ast.NodeVisitor):
 def scan_tests(path: Path, label: str) -> _TestScan:
     """Scan one Python file under the test directories."""
     tree = _parse(path, label)
-    scan = _TestScan(_imported_names(tree))
+    scan = _TestScan(_imported_names(tree), _module_bindings(tree), _symbol_table(path.read_bytes(), label))
     scan.visit(tree)
     return scan
 
@@ -686,6 +984,65 @@ def _setting_items(base: Path, head: Path, config: dict) -> set[str]:
     return items
 
 
+def _differs(base_path: Path, head_path: Path, label: str) -> bool:
+    """Whether a file's code differs between the trees; Python files are compared by syntax tree."""
+    if not (base_path.is_file() and head_path.is_file()):
+        return True
+    if label.endswith(".py"):
+        return ast.dump(_parse(base_path, label)) != ast.dump(_parse(head_path, label))
+    return base_path.read_bytes() != head_path.read_bytes()
+
+
+def _local_imports(path: Path, top: Path) -> set[Path]:
+    """The modules under *top* that *path* imports, with the packages they are in.
+
+    *top* is the directory of the check script being followed: a script run as
+    ``python scripts/check.py`` finds the modules there first on its import path. Importing
+    ``a.b`` also runs ``a/__init__.py``, so each package's initializer is included. Only
+    ``import`` statements are read: ``importlib``, ``__import__``, ``runpy`` or ``exec`` are not
+    followed.
+    """
+    try:
+        tree = ast.parse(path.read_bytes())
+    except (OSError, SyntaxError, ValueError):
+        return set()
+    stems = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            stems += [top.joinpath(*alias.name.split(".")) for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > len(path.parents):
+                continue
+            package = path.parents[node.level - 1] if node.level else top
+            module = package.joinpath(*(node.module or "").split(".")) if node.module else package
+            stems += [module, *(module / alias.name for alias in node.names)]
+    # A package shadows a module of the same name: ``import a`` runs a/__init__.py, never a.py.
+    candidates = {
+        stem / "__init__.py" if (stem / "__init__.py").is_file() else stem.with_suffix(".py") for stem in stems
+    }
+    candidates |= {package / "__init__.py" for stem in stems for package in stem.parents}
+    return {p for p in candidates if p.is_file() and p.is_relative_to(top)}
+
+
+def _checker_items(base: Path, head: Path, patterns: list[str]) -> set[str]:
+    """Check scripts of the base branch, and the modules beside them they import, that changed or are gone."""
+    seen: set[Path] = set()
+    for pattern in patterns:
+        for checker in base.glob(pattern):
+            pending = [checker]
+            while pending:
+                path = pending.pop()
+                if path not in seen and path.suffix == ".py":
+                    pending.extend(_local_imports(path, checker.parent))
+                seen.add(path)
+    items = set()
+    for base_path in seen:
+        label = base_path.relative_to(base).as_posix()
+        if base_path.is_file() and _differs(base_path, head / label, label):
+            items.add(f"checker-changed: {label}")
+    return items
+
+
 def _markers(requirements: object) -> dict[str, set[str]]:
     """Per package of a dependency group, the environment markers of its entries."""
     markers: dict[str, set[str]] = {}
@@ -749,29 +1106,20 @@ def find_items(base: Path, head: Path, config: dict) -> list[str]:
     items = _test_items(base, head, config["tests"])
     items |= _suppression_items(base, head, config["src"])
     items |= _setting_items(base, head, config)
+    items |= _checker_items(base, head, config["checkers"])
     items |= _coverage_items(base, head, config["coverage-baseline"])
     return sorted(items)
 
 
 def code_changes(base: Path, head: Path, directories: list[str]) -> list[str]:
     """Files under *directories* whose code differs; Python files are compared by syntax tree."""
-    changed = []
     labels: set[str] = set()
     for root in (base, head):
         for name in directories:
             for path in (root / name).rglob("*"):
                 if path.is_file() and "__pycache__" not in path.parts:
                     labels.add(path.relative_to(root).as_posix())
-    for label in sorted(labels):
-        base_path, head_path = base / label, head / label
-        if not (base_path.is_file() and head_path.is_file()):
-            changed.append(label)
-        elif label.endswith(".py"):
-            if ast.dump(_parse(base_path, label)) != ast.dump(_parse(head_path, label)):
-                changed.append(label)
-        elif base_path.read_bytes() != head_path.read_bytes():
-            changed.append(label)
-    return changed
+    return [label for label in sorted(labels) if _differs(base / label, head / label, label)]
 
 
 # --- the record and the verdict ------------------------------------------------------------------
@@ -816,8 +1164,9 @@ def judge(items: list[str], changed_code: list[str], base_record: list[dict], he
 def refuse_outside_links(root: Path, config: dict) -> None:
     """Raise :class:`UsageError` if a path the check reads under *root* is a link to outside it.
 
-    The paths read are the source and test directories, ``pyproject.toml``, the record and the
-    watched files; anything else in the checkout (a virtual environment, say) is not looked at.
+    The paths read are the source and test directories, ``pyproject.toml``, the record, the
+    watched files and the check scripts with everything in their directories; anything else in the
+    checkout (a virtual environment, say) is not looked at.
     """
     top = root.resolve()
     paths = [root / "pyproject.toml", root / config["record"]]
@@ -825,6 +1174,12 @@ def refuse_outside_links(root: Path, config: dict) -> None:
         paths.append(root / config["coverage-baseline"])
     for pattern in config["files"]:
         paths += sorted(root.glob(pattern))
+    for pattern in config["checkers"]:
+        for checker in sorted(root.glob(pattern)):
+            paths.append(checker)
+            # Every entry beside it, links to directories included (os.walk lists but does not enter them).
+            for parent, names, files in os.walk(checker.parent):
+                paths += [Path(parent, entry) for entry in (*names, *files)]
     for name in (*config["src"], *config["tests"]):
         directory = root / name
         paths.append(directory)

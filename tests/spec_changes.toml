@@ -1,8 +1,8 @@
 # Spec-change record.
 #
 # A pull request that weakens the checks (removes a test or an assertion, adds a skip, loosens a
-# tolerance, adds a suppression comment, relaxes a checker setting, lowers the coverage baseline
-# or drops a test dependency)
+# tolerance, adds a suppression comment, relaxes a checker setting, changes a check script,
+# lowers the coverage baseline or drops a test dependency)
 # changes no code, and adds one entry here per item that scripts/spec_check.py reports, with the
 # reason. Entries are only ever added. See "Run Tests" in CONTRIBUTING.md.
 #
