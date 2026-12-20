@@ -137,7 +137,8 @@ submitting a pull request—this guide will help you get started.
     To see the items of your branch before you push, with `main` merged into it:
 
     ```shell
-    python3 ../gwmock-data-main/scripts/spec_check.py --base ../gwmock-data-main --head .
+    UV_PYTHON=3.13 uv run --no-project python ../gwmock-data-main/scripts/spec_check.py \
+        --base ../gwmock-data-main --head .
     ```
 
 8. Open a Pull Request

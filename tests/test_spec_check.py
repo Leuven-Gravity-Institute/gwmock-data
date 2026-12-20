@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -264,6 +266,13 @@ def test_an_edited_call_is_compared_with_the_call_it_resembles(trees: tuple[Path
     assert _two_calls(trees, base, head) == ["assert-removed: tests/test_two.py::test_two"]
 
 
+def test_a_tolerance_dropped_from_a_kept_call_beside_an_added_one_is_an_item(trees: tuple[Path, Path]) -> None:
+    """A call that keeps its place but loses its tolerance is not paired with an added call."""
+    base = "    assert np.allclose(x, y, atol=0.0)\n"
+    head = "    assert np.allclose(x, y)\n    assert np.allclose(x, 2, atol=0.0)\n"
+    assert _two_calls(trees, base, head) == ["tolerance-loosened: tests/test_two.py::test_two atol"]
+
+
 def test_a_removed_assertion_in_a_helper_is_an_item(trees: tuple[Path, Path]) -> None:
     """A removed assertion in a helper is an item."""
     _edit(trees, "tests/test_grid.py", "    assert np.allclose(a, b, rtol=0.0, atol=1e-12)\n", "    pass\n")
@@ -292,6 +301,63 @@ def test_an_added_skip_is_an_item(trees: tuple[Path, Path], old: str, new: str) 
     """An added skip is an item."""
     _edit(trees, "tests/test_grid.py", old, new)
     assert _items(trees) == ["skip-added: tests/test_grid.py::test_grid"]
+
+
+def test_a_skip_added_to_an_existing_test_class_is_an_item(trees: tuple[Path, Path]) -> None:
+    """A skip marker on a class the base branch has reaches every test in it."""
+    _edit(trees, "tests/test_grid.py", "class TestSplit:", '@pytest.mark.skip(reason="later")\nclass TestSplit:')
+    assert _items(trees) == ["skip-added: tests/test_grid.py::TestSplit"]
+
+
+@pytest.mark.parametrize(
+    ("relative", "text", "item"),
+    [
+        (
+            "tests/conftest.py",
+            'import pytest\n\n\ndef pytest_runtest_setup(item):\n    pytest.skip("off")\n',
+            "skip-added: tests/conftest.py::pytest_runtest_setup",
+        ),
+        (
+            "tests/conftest.py",
+            'import pytest\n\npytest.skip("off", allow_module_level=True)\n',
+            "skip-added: tests/conftest.py::<module>",
+        ),
+        (
+            "tests/io/conftest.py",
+            'import pytest\n\n\n@pytest.fixture(autouse=True)\ndef _off():\n    pytest.skip("off")\n',
+            "skip-added: tests/io/conftest.py::_off",
+        ),
+    ],
+    ids=["hook", "module", "autouse-fixture"],
+)
+def test_a_skip_in_an_added_conftest_is_an_item(trees: tuple[Path, Path], relative: str, text: str, item: str) -> None:
+    """A conftest.py the pull request adds reaches existing tests."""
+    _write(trees[1], relative, text)
+    assert _items(trees) == [item]
+
+
+def test_a_skip_in_an_added_helper_or_fixture_of_an_existing_file_is_an_item(trees: tuple[Path, Path]) -> None:
+    """A helper or fixture added to an existing test module can skip the tests already there."""
+    _edit(
+        trees,
+        "tests/test_grid.py",
+        "class TestSplit:",
+        '@pytest.fixture(autouse=True)\ndef _off():\n    pytest.skip("off")\n\n\nclass TestSplit:',
+    )
+    assert _items(trees) == ["skip-added: tests/test_grid.py::_off"]
+
+
+def test_a_skip_in_an_added_test_class_is_not_an_item(trees: tuple[Path, Path]) -> None:
+    """A test class the pull request adds may skip its own tests, fixtures included."""
+    _edit(
+        trees,
+        "tests/test_grid.py",
+        "class TestSplit:",
+        '@pytest.mark.skipif(True, reason="")\nclass TestNew:\n'
+        '    @pytest.fixture(autouse=True)\n    def _need(self):\n        pytest.importorskip("h5py")\n\n'
+        "    def test_new(self):\n        assert True\n\n\nclass TestSplit:",
+    )
+    assert _items(trees) == []
 
 
 def test_a_module_level_skip_is_an_item(trees: tuple[Path, Path]) -> None:
@@ -516,6 +582,52 @@ def test_main_end_to_end(trees: tuple[Path, Path], capsys: pytest.CaptureFixture
     _write(head, "src/pkg/__init__.py", "VALUE = 2\n")
     assert spec_check.main(args) == 1
     assert "must not also change code" in capsys.readouterr().err
+
+
+def test_main_refuses_a_link_out_of_the_checkout(trees: tuple[Path, Path], capsys: pytest.CaptureFixture[str]) -> None:
+    """A record linked to the base checkout's copy cannot stand in for the pull request's."""
+    base, head = trees
+    record = head / "tests/spec_changes.toml"
+    record.unlink()
+    record.symlink_to(base / "tests/spec_changes.toml")
+    assert spec_check.main(["--base", str(base), "--head", str(head)]) == 2
+    assert "tests/spec_changes.toml is a link to outside the checkout" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("relative", ["tests", "tests/io", "tests/test_grid.py", ".github/workflows/ci.yml"])
+def test_main_refuses_a_linked_test_or_watched_path(
+    trees: tuple[Path, Path], capsys: pytest.CaptureFixture[str], relative: str
+) -> None:
+    """A test directory, test file or watched file linked to the base checkout is refused."""
+    base, head = trees
+    (base / "tests/io").mkdir(exist_ok=True)
+    target = head / relative
+    if target.is_dir():
+        shutil.rmtree(target)
+    elif target.exists():
+        target.unlink()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.symlink_to(base / relative)
+    assert spec_check.main(["--base", str(base), "--head", str(head)]) == 2
+    assert f"{relative} is a link to outside the checkout" in capsys.readouterr().err
+
+
+def test_links_the_check_does_not_read_or_that_stay_inside_are_allowed(trees: tuple[Path, Path]) -> None:
+    """A virtual environment's links and a link inside the checkout do not stop the check."""
+    base, head = trees
+    (head / ".venv/bin").mkdir(parents=True)
+    (head / ".venv/bin/python3").symlink_to(base / "pyproject.toml")
+    (head / "tests/test_alias.py").symlink_to(head / "tests/test_grid.py")
+    assert spec_check.main(["--base", str(base), "--head", str(head)]) == 0
+
+
+def test_the_documented_configuration_is_valid_toml() -> None:
+    """The configuration example in the script's documentation parses and loads."""
+    doc = spec_check.__doc__ or ""
+    start = doc.index("[tool.spec-check]")
+    block = doc[start : doc.index("\n\n", start)]
+    table = tomllib.loads("\n".join(line.strip() for line in block.splitlines()))
+    assert spec_check.load_config(table)["record"] == "tests/spec_changes.toml"
 
 
 def test_main_reports_an_unparsable_file_as_a_usage_error(

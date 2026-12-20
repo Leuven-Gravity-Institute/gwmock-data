@@ -26,7 +26,9 @@ Items, by kind:
 ``skip-added: <file>::<function>``
     A function under the test directories (or the module itself, ``<module>``) has more skips:
     ``skip``, ``skipif``, ``xfail`` or ``importorskip`` from pytest or unittest, as a marker or a
-    call. A skip in a test the pull request adds is not an item.
+    call. A skip in a test or test class the pull request adds is not an item; one in any other
+    function it adds (a fixture, a helper, a hook) or in a ``conftest.py`` it adds is, since it can
+    skip existing tests.
 ``tolerance-loosened: <file>::<function> <name>``
     A tolerance in a test function was raised, removed (falling back to the default) or changed to
     something that is not a number: an ``atol``, ``rtol``, ``abs`` or ``rel`` argument, or a name
@@ -44,9 +46,11 @@ Items, by kind:
     A dependency group or optional extra lost a package, which can make the tests that need it skip.
 
 The script reads its settings from the base branch's ``pyproject.toml``, so a pull request cannot
-change how it is judged::
+change how it is judged:
 
-    [tool.spec - check]
+.. code-block:: toml
+
+    [tool.spec-check]
     src = ["src"]  # code: a pull request with items must not change it
     tests = ["tests"]  # tests scanned for removed tests, assertions, skips, tolerances
     record = "tests/spec_changes.toml"  # the spec-change record
@@ -54,7 +58,9 @@ change how it is judged::
     files = [".pre-commit-config.yaml", ".github/workflows/*.yml"]  # watched configuration files
     dependencies = ["dependency-groups", "project.optional-dependencies"]
 
-The record is a TOML file with one ``[[change]]`` table per declared item::
+The record is a TOML file with one ``[[change]]`` table per declared item:
+
+.. code-block:: toml
 
     [[change]]
     item = "assert-removed: tests/test_grid.py::test_split"
@@ -64,7 +70,9 @@ Usage::
 
     python scripts/spec_check.py --base <base checkout> --head <checkout under test>
 
-It reads files only: nothing from either checkout is imported or run.
+It reads files only: nothing from either checkout is imported or run. A symbolic link in the
+checkout under test that points outside it is refused, so a file there cannot stand in for the
+base branch's copy.
 """
 
 from __future__ import annotations
@@ -73,6 +81,7 @@ import argparse
 import ast
 import difflib
 import io
+import os
 import re
 import sys
 import tokenize
@@ -192,6 +201,9 @@ class _Function:
         #: tolerance is passed to (the call without its tolerance arguments), so a tolerance is
         #: compared with its own earlier value rather than with another call's.
         self.tolerances: dict[str, list[tuple[str, object]]] = {}
+        #: Every call, in the same form, so a call that keeps its place but drops a tolerance is
+        #: told apart from one that was removed.
+        self.calls: Counter[str] = Counter()
 
 
 #: Positional index of the argument values in ``pytest.mark.parametrize(names, values)``.
@@ -234,8 +246,8 @@ class _TestScan(ast.NodeVisitor):
 
     def _enter(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> None:
         self._stack.append(node.name)
+        function = self.functions.setdefault(".".join(self._stack), _Function())
         if not isinstance(node, ast.ClassDef):
-            function = self.functions.setdefault(".".join(self._stack), _Function())
             for decorator in node.decorator_list:
                 call = decorator if isinstance(decorator, ast.Call) else None
                 if call and _dotted(call.func)[-1:] == ["parametrize"] and len(call.args) > _PARAMETRIZE_VALUES:
@@ -271,9 +283,10 @@ class _TestScan(ast.NodeVisitor):
             if name and (name[-1].startswith("assert") or name[-2:] in (["pytest", "raises"], ["pytest", "warns"])):
                 function.asserts += 1
             tolerances = [k for k in node.keywords if k.arg in _TOLERANCE_KEYWORDS]
+            bare = ast.Call(node.func, node.args, [k for k in node.keywords if k not in tolerances])
+            where = ast.unparse(bare)
+            function.calls[where] += 1
             if tolerances:
-                bare = ast.Call(node.func, node.args, [k for k in node.keywords if k not in tolerances])
-                where = ast.unparse(bare)
                 for keyword in tolerances:
                     function.tolerances.setdefault(str(keyword.arg), []).append((where, _number(keyword.value)))
         self.generic_visit(node)
@@ -331,7 +344,14 @@ def _settle(base: list[object], head: list[object]) -> tuple[bool, list[object],
     return loosened, rest[len(head) :], []
 
 
-def _loosened(base: list[tuple[str, object]], head: list[tuple[str, object]], *, removed: bool) -> bool:
+def _loosened(
+    base: list[tuple[str, object]],
+    head: list[tuple[str, object]],
+    *,
+    removed: bool,
+    base_calls: Counter[str] | None = None,
+    head_calls: Counter[str] | None = None,
+) -> bool:
     """Whether the tolerances *head* of one name are looser than *base*.
 
     The tolerances passed to the same call (the call without its tolerance arguments) are
@@ -339,11 +359,18 @@ def _loosened(base: list[tuple[str, object]], head: list[tuple[str, object]], *,
     is paired with the most similar call left on the other side, and its tolerance compared with
     that call's. A base value left over went with a removed call, which is allowed only when
     *removed* (assertions were removed, and are reported as such); a head value left over belongs
-    to an added call.
+    to an added call. A call still present that has lost the tolerance (more copies of it without
+    one than on the base side, counted from *base_calls* and *head_calls*) is a removed tolerance.
     """
+    base_calls = base_calls or Counter()
+    head_calls = head_calls or Counter()
     unpaired_base: list[tuple[str, object]] = []
     unpaired_head: list[tuple[str, object]] = []
     for call in dict.fromkeys(where for where, _ in (*base, *head)):
+        with_base = sum(1 for w, _ in base if w == call)
+        with_head = sum(1 for w, _ in head if w == call)
+        if call and head_calls[call] - with_head > base_calls[call] - with_base:
+            return True
         loosened, left_base, left_head = _settle([v for w, v in base if w == call], [v for w, v in head if w == call])
         if loosened:
             return True
@@ -408,15 +435,43 @@ def _compare_function(where: str, before: _Function, after: _Function | None) ->
     for key, values in before.tolerances.items():
         # A tolerance that went with a removed assertion is part of that item; the ones that
         # remain must still not be looser.
-        if _loosened(values, after.tolerances.get(key, []), removed=after.asserts < before.asserts):
+        if _loosened(
+            values,
+            after.tolerances.get(key, []),
+            removed=after.asserts < before.asserts,
+            base_calls=before.calls,
+            head_calls=after.calls,
+        ):
             items.add(f"tolerance-loosened: {where} {key}")
     return items
+
+
+def _is_new_test(name: str) -> bool:
+    """Whether a function the pull request adds is a test, or lies in a test class it adds."""
+    return name.split(".", 1)[0].lower().startswith("test")
+
+
+def _added_skips(label: str, scan: _TestScan, known: dict[str, _Function], *, new_file: bool) -> set[str]:
+    """Skips in what the pull request adds that can reach existing tests.
+
+    A test or test class it adds may skip itself. Any other function it adds (a fixture, a helper,
+    a hook) can skip existing tests, and so can anything in a ``conftest.py`` it adds; a test
+    module it adds reaches only its own tests.
+    """
+    if new_file and Path(label).name != "conftest.py":
+        return set()
+    return {
+        f"skip-added: {label}::{name}"
+        for name, function in scan.functions.items()
+        if function.skips and name not in known and (new_file or not _is_new_test(name))
+    }
 
 
 def _test_items(base: Path, head: Path, directories: list[str]) -> set[str]:
     items: set[str] = set()
     head_tests = _python_files(head, directories)
-    for label, base_path in _python_files(base, directories).items():
+    base_tests = _python_files(base, directories)
+    for label, base_path in base_tests.items():
         base_scan = scan_tests(base_path, label)
         if label not in head_tests:  # the whole file is gone: name what it held
             for name, before in base_scan.functions.items():
@@ -426,6 +481,10 @@ def _test_items(base: Path, head: Path, directories: list[str]) -> set[str]:
         head_scan = scan_tests(head_tests[label], label)
         for name, before in base_scan.functions.items():
             items |= _compare_function(f"{label}::{name}", before, head_scan.functions.get(name))
+        items |= _added_skips(label, head_scan, base_scan.functions, new_file=False)
+    for label, head_path in head_tests.items():
+        if label not in base_tests:
+            items |= _added_skips(label, scan_tests(head_path, label), {}, new_file=True)
     return items
 
 
@@ -530,9 +589,34 @@ def judge(items: list[str], changed_code: list[str], base_record: list[dict], he
     return problems
 
 
+def refuse_outside_links(root: Path, config: dict) -> None:
+    """Raise :class:`UsageError` if a path the check reads under *root* is a link to outside it.
+
+    The paths read are the source and test directories, ``pyproject.toml``, the record and the
+    watched files; anything else in the checkout (a virtual environment, say) is not looked at.
+    """
+    top = root.resolve()
+    paths = [root / "pyproject.toml", root / config["record"]]
+    for pattern in config["files"]:
+        paths += sorted(root.glob(pattern))
+    for name in (*config["src"], *config["tests"]):
+        directory = root / name
+        paths.append(directory)
+        if directory.is_dir() and not directory.is_symlink():
+            for parent, names, files in os.walk(directory):
+                paths += [Path(parent, entry) for entry in (*names, *files)]
+    for path in paths:
+        parts = path.relative_to(root).parts
+        for depth in range(1, len(parts) + 1):
+            step = root.joinpath(*parts[:depth])
+            if step.is_symlink() and not step.resolve().is_relative_to(top):
+                raise UsageError(f"{step.relative_to(root).as_posix()} is a link to outside the checkout")
+
+
 def run(base: Path, head: Path) -> int:
     """Compare *head* with *base* and print the verdict. Returns an exit status."""
     config = load_config(read_toml(base / "pyproject.toml"))
+    refuse_outside_links(head, config)
     items = find_items(base, head, config)
     changed = code_changes(base, head, config["src"])
     record = config["record"]
