@@ -32,8 +32,9 @@ Items, by kind:
     given equal constants or the same name twice (``assert_allclose(a, a)``), positionally or by
     keyword, unless ``equal_nan`` is anything but ``True``. Helpers are judged only as unittest's
     (called on ``self``) or numpy's or pandas' (as imported, and not also bound by the module
-    itself, as a ``def`` or an assignment would); ``assertIs`` only by identity. Other ``assert*``
-    calls, such as a mock's ``assert_called_with(1)``, always count.
+    itself where the call can see it, as a ``def``, an assignment or an argument would);
+    ``assertIs`` only by identity. Other ``assert*`` calls, such as a mock's
+    ``assert_called_with(1)``, always count.
 ``cases-removed: <file>::<test>``
     A ``pytest.mark.parametrize`` list of a test (positional or ``argvalues=``) has fewer cases.
 ``skip-added: <file>::<function>``
@@ -342,19 +343,45 @@ def _imported_names(tree: ast.Module) -> dict[str, list[list[str]]]:
     return names
 
 
-def _locally_bound(tree: ast.Module) -> set[str]:
-    """The names a module binds other than by importing them."""
+def _scope_bindings(scope: ast.AST) -> set[str]:
+    """The names a module, class or function binds in its own scope, other than by importing them.
+
+    That is its arguments, the ``def`` and ``class`` names in it, and every name it stores, deletes or
+    catches, lambdas and comprehensions included, but not the bodies of the functions and classes
+    defined in it, which are scopes of their own. ``x = x`` keeps what ``x`` was and binds nothing.
+    """
     bound = set()
-    for node in ast.walk(tree):
+    pending = [*ast.iter_child_nodes(scope)]
+    if isinstance(scope, ast.FunctionDef | ast.AsyncFunctionDef):
+        pending = [scope.args, *scope.body]
+    while pending:
+        node = pending.pop()
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
             bound.add(node.name)
-        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del):
+            pending += [*node.decorator_list, *getattr(node, "bases", []), *getattr(node, "keywords", [])]
+            continue
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Name)
+            and node.targets[0].id == node.value.id
+        ):
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del):
             bound.add(node.id)
         elif isinstance(node, ast.arg):
             bound.add(node.arg)
         elif isinstance(node, ast.ExceptHandler | ast.MatchAs | ast.MatchStar) and node.name:
             bound.add(node.name)
+        pending += ast.iter_child_nodes(node)
     return bound
+
+
+def _module_bindings(tree: ast.Module) -> set[str]:
+    """The names a module binds other than by importing them, ``global`` names in its functions included."""
+    declared = {name for node in ast.walk(tree) if isinstance(node, ast.Global) for name in node.names}
+    return _scope_bindings(tree) | declared
 
 
 _NO_VALUE = object()
@@ -489,7 +516,8 @@ class _TestScan(ast.NodeVisitor):
         self.functions: dict[str, _Function] = {"<module>": _Function()}
         self._stack: list[str] = []
         self._imported = imported or {}
-        self._bound = bound or set()
+        # The names bound in the module and in each scope on the stack, innermost last.
+        self._scopes: list[tuple[bool, set[str]]] = [(False, bound or set())]
 
     def _resolve(self, node: ast.AST) -> list[list[str]]:
         """Every dotted name *node* may stand for.
@@ -508,11 +536,17 @@ class _TestScan(ast.NodeVisitor):
     def _judged(self, func: ast.AST, names: list[list[str]]) -> list[list[str]]:
         """The meanings of a called name that may judge it unable to fail.
 
-        A name the module also binds itself (a ``def``, an assignment, an argument) may not be the
-        imported helper when called, so only its name as written is judged then.
+        A name bound other than by import where the call can see it (in the module, in an enclosing
+        function, or in the class whose body makes the call) may not be the imported helper there, so
+        only its name as written is judged then. Bindings in functions that do not enclose the call
+        are not seen, as in Python; a function's own names count wherever in it they are bound.
         """
         parts = _dotted(func)
-        return names[:1] if parts and parts[0] in self._bound else names
+        innermost = len(self._scopes) - 1
+        visible = set().union(
+            *(names for depth, (is_class, names) in enumerate(self._scopes) if not is_class or depth == innermost)
+        )
+        return names[:1] if parts and parts[0] in visible else names
 
     def _key(self) -> str:
         return ".".join(self._stack) or "<module>"
@@ -522,6 +556,7 @@ class _TestScan(ast.NodeVisitor):
 
     def _enter(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> None:
         self._stack.append(node.name)
+        self._scopes.append((isinstance(node, ast.ClassDef), _scope_bindings(node)))
         function = self.functions.setdefault(".".join(self._stack), _Function())
         if not isinstance(node, ast.ClassDef):
             for decorator in node.decorator_list:
@@ -533,6 +568,7 @@ class _TestScan(ast.NodeVisitor):
                     if isinstance(values, ast.List | ast.Tuple):
                         function.cases += len(values.elts)
         self.generic_visit(node)
+        self._scopes.pop()
         self._stack.pop()
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -595,7 +631,7 @@ class _TestScan(ast.NodeVisitor):
 def scan_tests(path: Path, label: str) -> _TestScan:
     """Scan one Python file under the test directories."""
     tree = _parse(path, label)
-    scan = _TestScan(_imported_names(tree), _locally_bound(tree))
+    scan = _TestScan(_imported_names(tree), _module_bindings(tree))
     scan.visit(tree)
     return scan
 

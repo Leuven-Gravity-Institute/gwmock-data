@@ -257,8 +257,32 @@ def test_an_assert_helper_that_can_fail_still_counts(trees: tuple[Path, Path], c
         ),
         ("import numpy as np\n\nnp = object()\n", "np.testing.assert_allclose(n, n)", ["assert-removed"]),
         ("import numpy.testing as npt\n", "npt.assert_allclose(n, n)", []),
+        ("import numpy as np\n\n\ndef other(np):\n    pass\n", "np.testing.assert_allclose(n, n)", []),
+        (
+            "from numpy.testing import assert_allclose\n\n\ndef other():\n    for assert_allclose in []:\n        pass\n",
+            "assert_allclose(n, n)",
+            [],
+        ),
+        ("import numpy as np\n\nnp = np\n", "np.testing.assert_allclose(n, n)", []),
+        ("import numpy as np\n\n\nclass C:\n    np = 1\n", "np.testing.assert_allclose(n, n)", []),
+        (
+            "import numpy as np\n\n\ndef other():\n    global np\n    np = 1\n",
+            "np.testing.assert_allclose(n, n)",
+            ["assert-removed"],
+        ),
     ],
-    ids=["equal-nan-false", "equal-nan-true", "local-helper", "rebound-module", "imported-alias"],
+    ids=[
+        "equal-nan-false",
+        "equal-nan-true",
+        "local-helper",
+        "rebound-module",
+        "imported-alias",
+        "argument-of-other-function",
+        "loop-variable-of-other-function",
+        "same-name-assignment",
+        "class-attribute",
+        "global-rebinding",
+    ],
 )
 def test_an_imported_helper_counts_unless_it_cannot_fail(
     trees: tuple[Path, Path], header: str, call: str, items: list[str]
@@ -269,6 +293,24 @@ def test_an_imported_helper_counts_unless_it_cannot_fail(
         _write(root, "tests/test_helper.py", header + body)
     _write(trees[1], "tests/test_helper.py", header + body.replace(f"    {call}\n", ""))
     assert _items(trees) == [f"{item}: tests/test_helper.py::test_helper" for item in items]
+
+
+@pytest.mark.parametrize(
+    "binding",
+    ["    np = object()\n", "    for np in [object()]:\n        pass\n", "    with n as np:\n        pass\n"],
+)
+def test_a_helper_name_the_test_itself_binds_still_counts(trees: tuple[Path, Path], binding: str) -> None:
+    """A test that binds the helper's name itself, wherever in its body, calls whatever it bound."""
+    header = "import numpy as np\n\n\ndef test_helper(n):\n"
+    body = f"{binding}    def inner():\n        np.testing.assert_allclose(n, n)\n    inner()\n    assert n\n"
+    for root in trees:
+        _write(root, "tests/test_helper.py", header + body)
+    _write(
+        trees[1],
+        "tests/test_helper.py",
+        header + body.replace("        np.testing.assert_allclose(n, n)\n", "        pass\n"),
+    )
+    assert _items(trees) == ["assert-removed: tests/test_helper.py::test_helper.inner"]
 
 
 def test_an_assertion_that_could_not_fail_can_be_removed(trees: tuple[Path, Path]) -> None:
