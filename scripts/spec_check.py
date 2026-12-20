@@ -43,9 +43,19 @@ Items, by kind:
     call, under whatever name it was imported or assigned as (``from pytest import skip as off``,
     ``import pytest as pt``, ``from pytest import *``, ``off = pytest.skip``). Names are followed
     without regard to scope or order, so reusing such a name for something else can report a skip
-    that is not one; it cannot hide one. A skip in a test or test class the pull request adds is not an item; one in any other
-    function it adds (a fixture, a helper, a hook) or in a ``conftest.py`` it adds is, since it can
-    skip existing tests.
+    that is not one; it cannot hide one. A skip in a test or test class the pull request adds to a
+    test module (one pytest collects tests from: ``test_*`` functions and ``Test*`` classes, by
+    pytest's default names, in ``test_*.py`` or ``*_test.py``) is not an item, nor one at module
+    level of a test module it adds. Anything else it adds can skip existing tests and is an item: a
+    fixture, helper or hook, a function nested in another, a method added to an existing test
+    class, and anything in a ``conftest.py`` or helper module it adds, module level included. A
+    unittest ``TestCase`` with another name is therefore taken for a helper.
+``hook-changed: <file>::<function>``
+    A pytest hook under the test directories (a function or method named ``pytest_*``, or marked
+    with ``hookimpl``) was added, removed or changed, compared by syntax tree: a hook can deselect,
+    skip or mark existing tests, or rewrite their outcome, without calling a skip. One already
+    reported as ``skip-added`` is not reported again. Hooks loaded from outside the test directories
+    (a plugin named in ``pytest_plugins`` or by an installed package) are not seen.
 ``tolerance-loosened: <file>::<function> <name>``
     A tolerance in a test function was raised, removed (falling back to the default) or changed to
     something that is not a number: an ``atol``, ``rtol``, ``abs`` or ``rel`` argument, or a name
@@ -264,6 +274,12 @@ class _Function:
         #: Every call, in the same form, so a call that keeps its place but drops a tolerance is
         #: told apart from one that was removed.
         self.calls: Counter[str] = Counter()
+        #: ``"class"`` or ``"function"`` (the module itself counts as a function).
+        self.kind = "function"
+        #: Whether it is a pytest hook: named ``pytest_*`` or marked with ``hookimpl``.
+        self.hook = False
+        #: Its syntax tree, without positions, so a changed hook is told from an unchanged one.
+        self.tree = ""
 
 
 #: Positional index of the argument values in ``pytest.mark.parametrize(names, values)``.
@@ -631,7 +647,14 @@ class _TestScan(ast.NodeVisitor):
         self._stack.append(node.name)
         self._scope(node, node.name)
         function = self.functions.setdefault(".".join(self._stack), _Function())
-        if not isinstance(node, ast.ClassDef):
+        function.tree = ast.dump(node)
+        if isinstance(node, ast.ClassDef):
+            function.kind = "class"
+        else:
+            function.hook = node.name.startswith("pytest_") or any(
+                _dotted(decorator.func if isinstance(decorator, ast.Call) else decorator)[-1:] == ["hookimpl"]
+                for decorator in node.decorator_list
+            )
             for decorator in node.decorator_list:
                 call = decorator if isinstance(decorator, ast.Call) else None
                 if call and _dotted(call.func)[-1:] == ["parametrize"]:
@@ -905,24 +928,71 @@ def _compare_function(where: str, before: _Function, after: _Function | None) ->
     return items
 
 
-def _is_new_test(name: str) -> bool:
-    """Whether a function the pull request adds is a test, or lies in a test class it adds."""
-    return name.split(".", 1)[0].lower().startswith("test")
+def _is_test_module(label: str) -> bool:
+    """Whether pytest collects tests from the file (its default ``test_*.py`` and ``*_test.py``)."""
+    name = Path(label).name
+    return name.startswith("test_") or name.endswith("_test.py")
 
 
-def _added_skips(label: str, scan: _TestScan, known: dict[str, _Function], *, new_file: bool) -> set[str]:
+def _collected(name: str, functions: dict[str, _Function]) -> bool:
+    """Whether pytest collects *name* as a test or test class, by its default names.
+
+    That is a ``test*`` function or a ``Test*`` class at the top of the module, or inside ``Test*``
+    classes; a function nested in a function is never collected.
+    """
+    parts = name.split(".")
+    for depth, part in enumerate(parts, 1):
+        if functions[".".join(parts[:depth])].kind == "class":
+            if not part.startswith("Test"):
+                return False
+        elif not part.startswith("test") or depth < len(parts):
+            return False
+    return True
+
+
+def _self_skip(name: str, functions: dict[str, _Function], known: dict[str, _Function], label: str) -> bool:
+    """Whether an added *name* lies in a test or test class the pull request adds, in a test module.
+
+    Such a skip reaches only the tests it adds. Anything else it adds (a helper, a fixture, a hook,
+    a nested function, a method of an existing test class) can be called by existing tests.
+    """
+    if not _is_test_module(label):
+        return False
+    parts = name.split(".")
+    outer = next(".".join(parts[:depth]) for depth in range(1, len(parts) + 1) if ".".join(parts[:depth]) not in known)
+    return _collected(outer, functions)
+
+
+def _added_skips(label: str, scan: _TestScan, known: dict[str, _Function]) -> set[str]:
     """Skips in what the pull request adds that can reach existing tests.
 
-    A test or test class it adds may skip itself. Any other function it adds (a fixture, a helper,
-    a hook) can skip existing tests, and so can anything in a ``conftest.py`` it adds; a test
-    module it adds reaches only its own tests.
+    A test or test class it adds may skip itself, and so may a test module it adds at module level.
+    Anything else it adds can skip existing tests: a helper, fixture or hook (in a test module, a
+    ``conftest.py`` or a helper module), a function nested in an existing one, a method added to an
+    existing test class, and a helper module's or ``conftest.py``'s module level.
     """
-    if new_file and Path(label).name != "conftest.py":
-        return set()
+    items = set()
+    for name, function in scan.functions.items():
+        if not function.skips or name in known:
+            continue
+        if name == "<module>" and _is_test_module(label):
+            continue  # a test module it adds, skipping its own tests
+        if name != "<module>" and _self_skip(name, scan.functions, known, label):
+            continue
+        items.add(f"skip-added: {label}::{name}")
+    return items
+
+
+def _changed_hooks(label: str, before: dict[str, _Function], after: dict[str, _Function]) -> set[str]:
+    """The pytest hooks added, changed or removed: a hook can deselect, skip or pass existing tests.
+
+    A hook that is already a ``skip-added`` item is not reported twice.
+    """
     return {
-        f"skip-added: {label}::{name}"
-        for name, function in scan.functions.items()
-        if function.skips and name not in known and (new_file or not _is_new_test(name))
+        f"hook-changed: {label}::{name}"
+        for name in {*before, *after}
+        if any(f.hook for f in (before.get(name), after.get(name)) if f)
+        and (name not in before or name not in after or before[name].tree != after[name].tree)
     }
 
 
@@ -936,15 +1006,20 @@ def _test_items(base: Path, head: Path, directories: list[str]) -> set[str]:
             for name, before in base_scan.functions.items():
                 if name != "<module>":
                     items |= _compare_function(f"{label}::{name}", before, None)
+            items |= _changed_hooks(label, base_scan.functions, {})
             continue
         head_scan = scan_tests(head_tests[label], label)
         for name, before in base_scan.functions.items():
             items |= _compare_function(f"{label}::{name}", before, head_scan.functions.get(name))
-        items |= _added_skips(label, head_scan, base_scan.functions, new_file=False)
+        items |= _added_skips(label, head_scan, base_scan.functions)
+        items |= _changed_hooks(label, base_scan.functions, head_scan.functions)
     for label, head_path in head_tests.items():
         if label not in base_tests:
-            items |= _added_skips(label, scan_tests(head_path, label), {}, new_file=True)
-    return items
+            head_scan = scan_tests(head_path, label)
+            items |= _added_skips(label, head_scan, {})
+            items |= _changed_hooks(label, {}, head_scan.functions)
+    skipped = {item.removeprefix("skip-added: ") for item in items if item.startswith("skip-added: ")}
+    return {item for item in items if item.removeprefix("hook-changed: ") not in skipped}
 
 
 def _suppression_items(base: Path, head: Path, directories: list[str]) -> set[str]:

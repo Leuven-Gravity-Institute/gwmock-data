@@ -133,7 +133,8 @@ submitting a pull request—this guide will help you get started.
     The **Spec changes** check (`scripts/spec_check.py`) enforces the first step. It compares the
     pull request with `main` and lists every way it weakens the checks: a removed or renamed test,
     a removed assertion or parametrized case (or one replaced by an assertion that cannot fail, such
-    as `assert True`), an added skip or xfail, a loosened tolerance, an added
+    as `assert True`), an added skip or xfail (in an existing test, or in a helper, fixture or module that
+    existing tests can reach), an added, changed or removed pytest hook, a loosened tolerance, an added
     `# noqa`, `# type: ignore`, `# pyright: ignore` or `# pragma: no cover` comment (or a rule code
     added to one), a lowered entry of the coverage baseline, a changed checker setting
     (`[tool.pytest]`, `[tool.coverage]`, `[tool.ruff]`, ... in `pyproject.toml`, the pre-commit
