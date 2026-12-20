@@ -27,8 +27,10 @@ Items, by kind:
 ``skip-added: <file>::<function>``
     A function under the test directories (or the module itself, ``<module>``) has more skips:
     ``skip``, ``skipif``, ``xfail`` or ``importorskip`` from pytest or unittest, as a marker or a
-    call, under whatever name it was imported as (``from pytest import skip as off``,
-    ``import pytest as pt``). A skip in a test or test class the pull request adds is not an item; one in any other
+    call, under whatever name it was imported or assigned as (``from pytest import skip as off``,
+    ``import pytest as pt``, ``from pytest import *``, ``off = pytest.skip``). Names are followed
+    without regard to scope, so reusing such a name for something else can report a skip that is
+    not one; it cannot hide one. A skip in a test or test class the pull request adds is not an item; one in any other
     function it adds (a fixture, a helper, a hook) or in a ``conftest.py`` it adds is, since it can
     skip existing tests.
 ``tolerance-loosened: <file>::<function> <name>``
@@ -288,17 +290,6 @@ def _imported_names(tree: ast.Module) -> dict[str, list[str]]:
     return names
 
 
-def _bound_names(function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
-    """The names a function binds itself: its arguments and every name it assigns."""
-    arguments = function.args
-    names = {a.arg for a in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs)}
-    names |= {a.arg for a in (arguments.vararg, arguments.kwarg) if a is not None}
-    for node in ast.walk(function):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del):
-            names.add(node.id)
-    return names
-
-
 class _TestScan(ast.NodeVisitor):
     """Collect, per function, its assertions, parametrize cases, skips and tolerances."""
 
@@ -306,19 +297,16 @@ class _TestScan(ast.NodeVisitor):
         self.functions: dict[str, _Function] = {"<module>": _Function()}
         self._stack: list[str] = []
         self._imported = imported or {}
-        #: Per enclosing function, the names it binds itself, which shadow an imported name.
-        self._local: list[set[str]] = []
 
     def _resolve(self, node: ast.AST) -> list[str]:
         """The dotted name of *node*, with an imported first name replaced by what it stands for.
 
-        A name the enclosing function binds itself (an argument, an assignment, a loop variable)
-        is the function's own, not the import.
+        Scopes are not followed: a name read anywhere in the module stands for what its import bound,
+        even where a function, class or comprehension binds the same name to something else. That can
+        only report a skip that is not one (to be declared), never hide one that is.
         """
         parts = _dotted(node)
-        if not parts or parts[0] not in self._imported or any(parts[0] in local for local in self._local):
-            return parts
-        return [*self._imported[parts[0]], *parts[1:]]
+        return [*self._imported[parts[0]], *parts[1:]] if parts and parts[0] in self._imported else parts
 
     def _key(self) -> str:
         return ".".join(self._stack) or "<module>"
@@ -338,12 +326,7 @@ class _TestScan(ast.NodeVisitor):
                         values = call.args[_PARAMETRIZE_VALUES]
                     if isinstance(values, ast.List | ast.Tuple):
                         function.cases += len(values.elts)
-        local = isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-        if local:
-            self._local.append(_bound_names(node))
         self.generic_visit(node)
-        if local:
-            self._local.pop()
         self._stack.pop()
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:

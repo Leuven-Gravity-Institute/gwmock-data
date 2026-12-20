@@ -340,8 +340,8 @@ def test_a_skip_reached_through_a_star_import_or_rebound_name_is_an_item(
     assert _items(trees) == ["skip-added: tests/test_grid.py::test_grid"]
 
 
-def test_a_name_bound_over_an_imported_skip_is_not_a_skip(trees: tuple[Path, Path]) -> None:
-    """Assigning to a name that an import bound to a skip is not itself a skip."""
+def test_a_name_only_assigned_over_an_imported_skip_is_not_a_skip(trees: tuple[Path, Path]) -> None:
+    """Binding a name that an import bound to a skip, without reading it, is not a skip."""
     for root in trees:
         _write(
             root,
@@ -349,12 +349,32 @@ def test_a_name_bound_over_an_imported_skip_is_not_a_skip(trees: tuple[Path, Pat
             TEST_FILE.replace("import pytest\n", "import pytest\nfrom pytest import skip\n", 1),
         )
     _edit(
-        trees,
-        "tests/test_grid.py",
-        "    assert n > 0\n",
-        "    for skip in range(n):\n        assert skip >= 0\n    assert n > 0\n",
+        trees, "tests/test_grid.py", "    assert n > 0\n", "    for skip in range(n):\n        pass\n    assert n > 0\n"
     )
     assert _items(trees) == []
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "    def helper():\n        skip = 1\n        return skip\n",
+        "    _ = [skip for skip in range(3)]\n",
+        "    class C:\n        skip = 1\n",
+        "    global skip\n    skip = None\n",
+        "    skip = print\n",
+    ],
+    ids=["nested-function", "comprehension", "class-body", "global", "local-rebinding"],
+)
+def test_a_name_rebound_in_any_scope_does_not_hide_an_imported_skip(trees: tuple[Path, Path], binding: str) -> None:
+    """Names read are resolved through their imports whatever else binds them: rebinding can only add an item."""
+    for root in trees:
+        _write(
+            root,
+            "tests/test_grid.py",
+            TEST_FILE.replace("import pytest\n", "import pytest\nfrom pytest import skip\n", 1),
+        )
+    _edit(trees, "tests/test_grid.py", "    assert n > 0\n", f'{binding}    skip("later")\n    assert n > 0\n')
+    assert _items(trees) == ["skip-added: tests/test_grid.py::test_grid"]
 
 
 def test_a_call_named_like_a_skip_from_another_module_is_not_an_item(trees: tuple[Path, Path]) -> None:
