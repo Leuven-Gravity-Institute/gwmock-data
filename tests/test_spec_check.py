@@ -416,6 +416,84 @@ def test_an_added_suppression_comment_is_an_item(trees: tuple[Path, Path]) -> No
     assert _items(trees) == ["suppression-added: src/pkg/__init__.py"]
 
 
+@pytest.mark.parametrize("comment", ["pragma: no cover", "pragma: no branch"])
+def test_an_added_coverage_exclusion_is_an_item(trees: tuple[Path, Path], comment: str) -> None:
+    """A comment that takes code out of the coverage measurement is a suppression."""
+    _write(trees[1], "src/pkg/__init__.py", f"VALUE = 1  # noqa: E501\nif VALUE:  # {comment}\n    VALUE = 2\n")
+    assert _items(trees) == ["suppression-added: src/pkg/__init__.py"]
+
+
+RATCHET = '\n[tool.coverage-ratchet]\nbaseline = "tests/coverage_baseline.json"\nfloor = 95.0\n'
+BASELINE = '{"src/pkg/__init__.py": {"branches": 100.0, "lines": 97.5}}\n'
+
+
+def _ratchet_items(trees: tuple[Path, Path], head_baseline: str) -> list[str]:
+    """Items when both trees use the coverage ratchet and the head's baseline reads *head_baseline*."""
+    base, head = trees
+    for root in trees:
+        _write(root, "pyproject.toml", PYPROJECT + RATCHET)
+    _write(base, "tests/coverage_baseline.json", BASELINE)
+    _write(head, "tests/coverage_baseline.json", head_baseline)
+    return spec_check.find_items(base, head, spec_check.load_config(tomllib.loads(PYPROJECT + RATCHET)))
+
+
+@pytest.mark.parametrize(
+    "head_baseline",
+    [
+        '{"src/pkg/__init__.py": {"branches": 100.0, "lines": 97.49}}',
+        '{"src/pkg/__init__.py": {"branches": 99.99, "lines": 97.5}}',
+        '{"src/pkg/__init__.py": {"branches": 100.0, "lines": "97.5"}}',
+        '{"src/pkg/__init__.py": {"branches": 100.0}}',
+        "{}",
+    ],
+    ids=["lines-lowered", "branches-lowered", "not-a-number", "kind-removed", "entry-removed"],
+)
+def test_a_lowered_coverage_baseline_entry_is_an_item(trees: tuple[Path, Path], head_baseline: str) -> None:
+    """Lowering or dropping an entry of the coverage baseline, for a file that remains, is an item."""
+    assert _ratchet_items(trees, head_baseline) == ["coverage-lowered: src/pkg/__init__.py"]
+
+
+@pytest.mark.parametrize(
+    "head_baseline",
+    [
+        BASELINE,
+        '{"src/pkg/__init__.py": {"branches": 100.0, "lines": 100}}',
+        '{"src/pkg/__init__.py": {"branches": 100.0, "lines": 97.5}, "src/pkg/new.py": {"branches": 0, "lines": 0}}',
+    ],
+    ids=["unchanged", "raised", "entry-added"],
+)
+def test_a_kept_or_raised_coverage_baseline_is_not_an_item(trees: tuple[Path, Path], head_baseline: str) -> None:
+    """Raising an entry or adding one for a new file is not an item."""
+    assert _ratchet_items(trees, head_baseline) == []
+
+
+def test_an_entry_removed_with_its_source_file_is_not_an_item(trees: tuple[Path, Path]) -> None:
+    """A baseline entry goes with the source file it measured."""
+    (trees[1] / "src/pkg/__init__.py").unlink()
+    assert _ratchet_items(trees, "{}") == []
+
+
+def test_a_changed_ratchet_setting_is_an_item(trees: tuple[Path, Path]) -> None:
+    """The ratchet's floor is a checker setting."""
+    base, head = trees
+    _write(base, "pyproject.toml", PYPROJECT + RATCHET)
+    _write(head, "pyproject.toml", PYPROJECT + RATCHET.replace("95.0", "50.0"))
+    config = spec_check.load_config(tomllib.loads(PYPROJECT + RATCHET))
+    assert spec_check.find_items(base, head, config) == ["setting-changed: pyproject.toml [tool.coverage-ratchet]"]
+
+
+def test_an_unreadable_coverage_baseline_is_a_usage_error(trees: tuple[Path, Path]) -> None:
+    """A baseline that is not JSON stops the check rather than passing it."""
+    with pytest.raises(spec_check.UsageError, match="not valid JSON"):
+        _ratchet_items(trees, "{")
+
+
+def test_without_a_ratchet_the_baseline_is_not_read(trees: tuple[Path, Path]) -> None:
+    """A project that does not use the coverage ratchet has no coverage items."""
+    _write(trees[1], "tests/coverage_baseline.json", "{")
+    assert _items(trees) == []
+
+
 def test_a_moved_or_removed_suppression_comment_is_not_an_item(trees: tuple[Path, Path]) -> None:
     """A moved or removed suppression comment is not an item."""
     _write(trees[1], "src/pkg/__init__.py", "# the value\nVALUE = 1\n")

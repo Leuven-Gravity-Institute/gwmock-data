@@ -111,6 +111,18 @@ submitting a pull request—this guide will help you get started.
         --base ../gwmock-data-main --head . --work ../base-tests-work
     ```
 
+    The **coverage-ratchet** job of the same check (`scripts/coverage_ratchet.py`) runs the pull
+    request's own tests, with `main`'s settings, and compares each source file's line and branch
+    coverage with its entry in `tests/coverage_baseline.json`. The coverage must equal the entry:
+    a file whose coverage fell fails, and a file whose coverage rose needs its entry raised in the
+    same pull request, so that the gain is kept. A new source file needs at least 95% line and
+    branch coverage. When the job fails, its log shows the baseline it measured. To write the
+    baseline for your branch:
+
+    ```shell
+    UV_PYTHON=3.13 uv run --no-project python scripts/coverage_ratchet.py update
+    ```
+
     To change behaviour that existing tests pin down, use two pull requests:
 
     1. A pull request that changes no code under `src/` (comments aside): it loosens or removes the
@@ -121,7 +133,8 @@ submitting a pull request—this guide will help you get started.
     The **Spec changes** check (`scripts/spec_check.py`) enforces the first step. It compares the
     pull request with `main` and lists every way it weakens the checks: a removed or renamed test,
     a removed assertion or parametrized case, an added skip or xfail, a loosened tolerance, an added
-    `# noqa`, `# type: ignore` or `# pyright: ignore` comment, a changed checker setting
+    `# noqa`, `# type: ignore`, `# pyright: ignore` or `# pragma: no cover` comment, a lowered
+    entry of the coverage baseline, a changed checker setting
     (`[tool.pytest]`, `[tool.coverage]`, `[tool.ruff]`, ... in `pyproject.toml`, the pre-commit
     configuration, the workflows; version pins excepted) or a package removed from a dependency
     group. The check fails if any of these is not declared in the record, if the record declares
