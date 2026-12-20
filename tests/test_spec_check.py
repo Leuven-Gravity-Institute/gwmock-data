@@ -342,6 +342,19 @@ def test_a_removed_raises_imported_by_name_is_an_item(trees: tuple[Path, Path], 
     assert _items(trees) == ["assert-removed: tests/test_r.py::test_r"]
 
 
+@pytest.mark.parametrize(
+    ("cases", "items"),
+    [("[1, 2]", ["cases-removed: tests/test_grid.py::test_grid"]), ("[1, 2, 3, 4]", [])],
+    ids=["fewer", "more"],
+)
+def test_cases_passed_as_argvalues_are_counted(trees: tuple[Path, Path], cases: str, items: list[str]) -> None:
+    """Parametrize cases given by keyword are counted like positional ones."""
+    for root in trees:
+        _write(root, "tests/test_grid.py", TEST_FILE.replace('"n", [1, 2, 3]', '"n", argvalues=[1, 2, 3]'))
+    _edit(trees, "tests/test_grid.py", "argvalues=[1, 2, 3]", f"argvalues={cases}")
+    assert _items(trees) == items
+
+
 def test_a_skip_added_to_an_existing_test_class_is_an_item(trees: tuple[Path, Path]) -> None:
     """A skip marker on a class the base branch has reaches every test in it."""
     _edit(trees, "tests/test_grid.py", "class TestSplit:", '@pytest.mark.skip(reason="later")\nclass TestSplit:')

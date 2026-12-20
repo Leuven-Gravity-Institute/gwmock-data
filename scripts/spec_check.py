@@ -23,7 +23,7 @@ Items, by kind:
     functions whose name starts with ``assert``, and ``pytest.raises``/``pytest.warns``. Names are
     followed through the file's imports, so ``from pytest import raises`` counts too.
 ``cases-removed: <file>::<test>``
-    A ``pytest.mark.parametrize`` list of a test has fewer cases.
+    A ``pytest.mark.parametrize`` list of a test (positional or ``argvalues=``) has fewer cases.
 ``skip-added: <file>::<function>``
     A function under the test directories (or the module itself, ``<module>``) has more skips:
     ``skip``, ``skipif``, ``xfail`` or ``importorskip`` from pytest or unittest, as a marker or a
@@ -294,8 +294,10 @@ class _TestScan(ast.NodeVisitor):
         if not isinstance(node, ast.ClassDef):
             for decorator in node.decorator_list:
                 call = decorator if isinstance(decorator, ast.Call) else None
-                if call and _dotted(call.func)[-1:] == ["parametrize"] and len(call.args) > _PARAMETRIZE_VALUES:
-                    values = call.args[_PARAMETRIZE_VALUES]
+                if call and _dotted(call.func)[-1:] == ["parametrize"]:
+                    values = next((k.value for k in call.keywords if k.arg == "argvalues"), None)
+                    if values is None and len(call.args) > _PARAMETRIZE_VALUES:
+                        values = call.args[_PARAMETRIZE_VALUES]
                     if isinstance(values, ast.List | ast.Tuple):
                         function.cases += len(values.elts)
         self.generic_visit(node)
