@@ -1,0 +1,647 @@
+"""Check that a pull request declares every way it weakens the checks, and changes no code with them.
+
+Tests and check settings pin down behaviour. A pull request can loosen that pin: delete a test or an
+assertion, skip a test, widen a tolerance, add a suppression comment, relax a checker setting or drop
+a test dependency. This script compares the base branch with the code under test and lists each such
+change as an item, for example ``assert-removed: tests/test_grid.py::test_split``. The check passes
+only if
+
+* every item is declared in the spec-change record (``tests/spec_changes.toml``) by an entry the pull
+  request adds, with the reason for it;
+* every entry the pull request adds names an item the pull request contains;
+* a pull request with any item changes no code: the Python files under the source directories parse
+  to the same syntax tree on both sides (comments and formatting may differ), and no other file there
+  changes;
+* the record only gains entries: those already on the base branch stay as they are.
+
+Items, by kind:
+
+``test-removed: <file>::<test>``
+    A test function present on the base branch is gone (deleted, renamed or moved).
+``assert-removed: <file>::<function>``
+    A function under the test directories has fewer assertions: ``assert`` statements, calls to
+    functions whose name starts with ``assert``, and ``pytest.raises``/``pytest.warns``.
+``cases-removed: <file>::<test>``
+    A ``pytest.mark.parametrize`` list of a test has fewer cases.
+``skip-added: <file>::<function>``
+    A function under the test directories (or the module itself, ``<module>``) has more skips:
+    ``skip``, ``skipif``, ``xfail`` or ``importorskip`` from pytest or unittest, as a marker or a
+    call. A skip in a test or test class the pull request adds is not an item; one in any other
+    function it adds (a fixture, a helper, a hook) or in a ``conftest.py`` it adds is, since it can
+    skip existing tests.
+``tolerance-loosened: <file>::<function> <name>``
+    A tolerance in a test function was raised, removed (falling back to the default) or changed to
+    something that is not a number: an ``atol``, ``rtol``, ``abs`` or ``rel`` argument, or a name
+    such as ``ATOL`` or ``POSITION_TOLERANCE`` assigned a number. Each is compared with the value
+    passed to the same call on the base branch. Lowering one is not an item, and one that
+    disappears with a removed assertion is part of that ``assert-removed`` item.
+``suppression-added: <file>``
+    A source file has more ``# type: ignore``, ``# pyright: ignore`` or ``# noqa`` comments.
+``setting-changed: pyproject.toml [<table>]``
+    A checker table present on the base branch (pytest, coverage, ruff, ...) changed or was removed.
+``setting-changed: <file>``
+    A watched configuration file, such as the pre-commit configuration or a workflow, changed or was
+    removed. Version pins (``rev:`` lines, the commit an action is pinned to) are ignored.
+``dependency-removed: <group> <package>``
+    A dependency group or optional extra lost a package, which can make the tests that need it skip.
+
+The script reads its settings from the base branch's ``pyproject.toml``, so a pull request cannot
+change how it is judged:
+
+.. code-block:: toml
+
+    [tool.spec-check]
+    src = ["src"]  # code: a pull request with items must not change it
+    tests = ["tests"]  # tests scanned for removed tests, assertions, skips, tolerances
+    record = "tests/spec_changes.toml"  # the spec-change record
+    settings = ["tool.pytest", "tool.coverage", "tool.ruff"]  # checker tables in pyproject.toml
+    files = [".pre-commit-config.yaml", ".github/workflows/*.yml"]  # watched configuration files
+    dependencies = ["dependency-groups", "project.optional-dependencies"]
+
+The record is a TOML file with one ``[[change]]`` table per declared item:
+
+.. code-block:: toml
+
+    [[change]]
+    item = "assert-removed: tests/test_grid.py::test_split"
+    reason = "The split no longer rounds; the new behaviour is pinned by test_split_floor."
+
+Usage::
+
+    python scripts/spec_check.py --base <base checkout> --head <checkout under test>
+
+It reads files only: nothing from either checkout is imported or run. A symbolic link in the
+checkout under test that points outside it is refused, so a file there cannot stand in for the
+base branch's copy.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import difflib
+import io
+import os
+import re
+import sys
+import tokenize
+import tomllib
+from collections import Counter
+from pathlib import Path
+
+DEFAULT_CONFIG: dict[str, object] = {
+    "src": ["src"],
+    "tests": ["tests"],
+    "record": "tests/spec_changes.toml",
+    "settings": [
+        "tool.pytest",
+        "tool.coverage",
+        "tool.ruff",
+        "tool.pyright",
+        "tool.mypy",
+        "tool.base-tests",
+        "tool.spec-check",
+    ],
+    "files": [".pre-commit-config.yaml", ".github/workflows/*.yml", ".github/workflows/*.yaml"],
+    "dependencies": ["dependency-groups", "project.optional-dependencies"],
+}
+
+_LIST_KEYS = ("src", "tests", "settings", "files", "dependencies")
+
+#: Names of pytest/unittest attributes that skip or expect failure.
+_SKIPS = frozenset({"skip", "skipif", "xfail", "importorskip", "skipIf", "skipUnless", "expectedFailure"})
+
+#: Keyword arguments that set a tolerance.
+_TOLERANCE_KEYWORDS = frozenset({"atol", "rtol", "abs", "rel"})
+
+#: Assigned names that hold a tolerance.
+_TOLERANCE_NAME = re.compile(r"(?i)^(a|r)?tol(erance)?$|_(a|r)?tol(erance)?$")
+
+#: Suppression comments.
+_SUPPRESSION = re.compile(r"type:\s*ignore|pyright:\s*ignore|noqa", re.IGNORECASE)
+
+#: Version pins that tools update on their own; they do not change what a check does.
+_PINS = (
+    (re.compile(r"^(\s*-?\s*rev:\s*).*$", re.MULTILINE), r"\1<pin>"),
+    (re.compile(r"(uses:\s*[^@\s]+@)[0-9a-f]{40}(\s*#.*)?$", re.MULTILINE), r"\1<pin>"),
+)
+
+
+class UsageError(Exception):
+    """A problem with the inputs rather than with the change being judged."""
+
+
+# --- configuration -------------------------------------------------------------------------------
+
+
+def read_toml(path: Path) -> dict:
+    """Return the parsed TOML file at *path* (empty if there is none)."""
+    if not path.is_file():
+        return {}
+    try:
+        with path.open("rb") as handle:
+            return tomllib.load(handle)
+    except tomllib.TOMLDecodeError as exc:
+        raise UsageError(f"{path.name} is not valid TOML: {exc}") from exc
+
+
+def load_config(pyproject: dict) -> dict:
+    """Merge the ``[tool.spec-check]`` table over the defaults, rejecting unknown keys."""
+    table = pyproject.get("tool", {}).get("spec-check", {})
+    unknown = set(table) - set(DEFAULT_CONFIG)
+    if unknown:
+        raise UsageError(f"unknown [tool.spec-check] keys: {sorted(unknown)}")
+    config = dict(DEFAULT_CONFIG)
+    for key, value in table.items():
+        if key in _LIST_KEYS:
+            if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+                raise UsageError(f"[tool.spec-check] {key} must be a list of strings")
+        elif not isinstance(value, str):
+            raise UsageError(f"[tool.spec-check] {key} must be a string")
+        config[key] = value
+    return config
+
+
+def _lookup(document: dict, dotted: str) -> object:
+    node: object = document
+    for part in dotted.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    return node
+
+
+# --- reading the trees ---------------------------------------------------------------------------
+
+
+def _python_files(root: Path, directories: list[str]) -> dict[str, Path]:
+    files = {}
+    for name in directories:
+        for path in sorted((root / name).rglob("*.py")):
+            if "__pycache__" not in path.parts:
+                files[path.relative_to(root).as_posix()] = path
+    return files
+
+
+def _parse(path: Path, label: str) -> ast.Module:
+    try:
+        return ast.parse(path.read_bytes(), filename=label)
+    except SyntaxError as exc:
+        raise UsageError(f"{label} does not parse: {exc.msg} (line {exc.lineno})") from exc
+
+
+class _Function:
+    """What a function under the test directories pins down."""
+
+    def __init__(self) -> None:
+        self.asserts = 0
+        self.cases = 0
+        self.skips = 0
+        #: Per tolerance name, ``(where, value)`` in source order. ``where`` identifies the call the
+        #: tolerance is passed to (the call without its tolerance arguments), so a tolerance is
+        #: compared with its own earlier value rather than with another call's.
+        self.tolerances: dict[str, list[tuple[str, object]]] = {}
+        #: Every call, in the same form, so a call that keeps its place but drops a tolerance is
+        #: told apart from one that was removed.
+        self.calls: Counter[str] = Counter()
+
+
+#: Positional index of the argument values in ``pytest.mark.parametrize(names, values)``.
+_PARAMETRIZE_VALUES = 1
+
+
+def _dotted(node: ast.AST) -> list[str]:
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+    return parts[::-1]
+
+
+def _number(node: ast.AST) -> object:
+    """A literal number as a float, or the expression's source form when it is not one."""
+    try:
+        value = ast.literal_eval(node)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return ast.unparse(node)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return ast.unparse(node)
+    return float(value)
+
+
+class _TestScan(ast.NodeVisitor):
+    """Collect, per function, its assertions, parametrize cases, skips and tolerances."""
+
+    def __init__(self) -> None:
+        self.functions: dict[str, _Function] = {"<module>": _Function()}
+        self._stack: list[str] = []
+
+    def _key(self) -> str:
+        return ".".join(self._stack) or "<module>"
+
+    def _current(self) -> _Function:
+        return self.functions.setdefault(self._key(), _Function())
+
+    def _enter(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> None:
+        self._stack.append(node.name)
+        function = self.functions.setdefault(".".join(self._stack), _Function())
+        if not isinstance(node, ast.ClassDef):
+            for decorator in node.decorator_list:
+                call = decorator if isinstance(decorator, ast.Call) else None
+                if call and _dotted(call.func)[-1:] == ["parametrize"] and len(call.args) > _PARAMETRIZE_VALUES:
+                    values = call.args[_PARAMETRIZE_VALUES]
+                    if isinstance(values, ast.List | ast.Tuple):
+                        function.cases += len(values.elts)
+        self.generic_visit(node)
+        self._stack.pop()
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._enter(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._enter(node)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self._enter(node)
+
+    def visit_Assert(self, node: ast.Assert) -> None:
+        if self._stack:
+            self._current().asserts += 1
+        self.generic_visit(node)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if node.attr in _SKIPS and {"pytest", "unittest", "mark"} & set(_dotted(node)):
+            self._current().skips += 1
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        if self._stack:
+            function = self._current()
+            name = _dotted(node.func)
+            if name and (name[-1].startswith("assert") or name[-2:] in (["pytest", "raises"], ["pytest", "warns"])):
+                function.asserts += 1
+            tolerances = [k for k in node.keywords if k.arg in _TOLERANCE_KEYWORDS]
+            bare = ast.Call(node.func, node.args, [k for k in node.keywords if k not in tolerances])
+            where = ast.unparse(bare)
+            function.calls[where] += 1
+            if tolerances:
+                for keyword in tolerances:
+                    function.tolerances.setdefault(str(keyword.arg), []).append((where, _number(keyword.value)))
+        self.generic_visit(node)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        self._assigned(node.targets, node.value)
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if node.value is not None:
+            self._assigned([node.target], node.value)
+        self.generic_visit(node)
+
+    def _assigned(self, targets: list[ast.expr], value: ast.expr) -> None:
+        for target in targets:
+            if isinstance(target, ast.Name) and _TOLERANCE_NAME.search(target.id):
+                self._current().tolerances.setdefault(target.id, []).append(("", _number(value)))
+
+
+def scan_tests(path: Path, label: str) -> _TestScan:
+    """Scan one Python file under the test directories."""
+    scan = _TestScan()
+    scan.visit(_parse(path, label))
+    return scan
+
+
+def _not_looser(base: object, head: object) -> bool:
+    """Whether the tolerance *head* is no looser than *base*: the same, or a number no larger."""
+    if isinstance(base, float) and isinstance(head, float):
+        return head <= base
+    return repr(head) == repr(base)
+
+
+def _settle(base: list[object], head: list[object]) -> tuple[bool, list[object], list[object]]:
+    """Compare the tolerances passed to one call: whether one was loosened, and what is unpaired.
+
+    A value kept exactly is unchanged. Of the rest, as many on each side are paired in source
+    order; otherwise, since any base value could be the one a head value replaced, each head value
+    must be no looser than every base value, and the surplus base values count as removed. A side
+    left empty leaves the other side's values unpaired.
+    """
+    head = list(head)
+    rest = []
+    for value in base:
+        same = next((i for i, h in enumerate(head) if repr(h) == repr(value)), None)
+        if same is None:
+            rest.append(value)
+        else:
+            del head[same]
+    if not rest or not head:
+        return False, rest, head
+    if len(rest) == len(head):
+        return not all(_not_looser(b, h) for b, h in zip(rest, head, strict=True)), [], []
+    loosened = not all(_not_looser(b, h) for h in head for b in rest)
+    return loosened, rest[len(head) :], []
+
+
+def _loosened(
+    base: list[tuple[str, object]],
+    head: list[tuple[str, object]],
+    *,
+    removed: bool,
+    base_calls: Counter[str] | None = None,
+    head_calls: Counter[str] | None = None,
+) -> bool:
+    """Whether the tolerances *head* of one name are looser than *base*.
+
+    The tolerances passed to the same call (the call without its tolerance arguments) are
+    compared first. A call found on one side only was edited, added or removed: each edited call
+    is paired with the most similar call left on the other side, and its tolerance compared with
+    that call's. A base value left over went with a removed call, which is allowed only when
+    *removed* (assertions were removed, and are reported as such); a head value left over belongs
+    to an added call. A call still present that has lost the tolerance (more copies of it without
+    one than on the base side, counted from *base_calls* and *head_calls*) is a removed tolerance.
+    """
+    base_calls = base_calls or Counter()
+    head_calls = head_calls or Counter()
+    unpaired_base: list[tuple[str, object]] = []
+    unpaired_head: list[tuple[str, object]] = []
+    for call in dict.fromkeys(where for where, _ in (*base, *head)):
+        with_base = sum(1 for w, _ in base if w == call)
+        with_head = sum(1 for w, _ in head if w == call)
+        if call and head_calls[call] - with_head > base_calls[call] - with_base:
+            return True
+        loosened, left_base, left_head = _settle([v for w, v in base if w == call], [v for w, v in head if w == call])
+        if loosened:
+            return True
+        unpaired_base += [(call, v) for v in left_base]
+        unpaired_head += [(call, v) for v in left_head]
+    pairs = sorted(
+        (
+            (-difflib.SequenceMatcher(None, b[0], h[0]).ratio(), i, j)
+            for i, b in enumerate(unpaired_base)
+            for j, h in enumerate(unpaired_head)
+        )
+    )
+    paired_base: set[int] = set()
+    paired_head: set[int] = set()
+    for _, i, j in pairs:
+        if i in paired_base or j in paired_head:
+            continue
+        paired_base.add(i)
+        paired_head.add(j)
+        if not _not_looser(unpaired_base[i][1], unpaired_head[j][1]):
+            return True
+    return len(paired_base) < len(unpaired_base) and not removed
+
+
+def suppression_count(path: Path) -> int:
+    """The number of suppression comments in a Python file."""
+    tokens = tokenize.generate_tokens(io.StringIO(path.read_text(encoding="utf-8", errors="replace")).readline)
+    try:
+        return sum(1 for token in tokens if token.type == tokenize.COMMENT and _SUPPRESSION.search(token.string))
+    except (tokenize.TokenError, SyntaxError):
+        return 0
+
+
+def _normalise(text: str) -> str:
+    for pattern, replacement in _PINS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def _package(requirement: object) -> str | None:
+    if not isinstance(requirement, str):
+        return None  # an include-group table
+    match = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", requirement)
+    return re.sub(r"[-_.]+", "-", match.group(1)).lower() if match else None
+
+
+# --- finding items -------------------------------------------------------------------------------
+
+
+def _compare_function(where: str, before: _Function, after: _Function | None) -> set[str]:
+    if after is None:
+        if where.rsplit("::", 1)[-1].rsplit(".", 1)[-1].startswith("test"):
+            return {f"test-removed: {where}"}
+        return {f"assert-removed: {where}"} if before.asserts else set()
+    items = set()
+    if after.asserts < before.asserts:
+        items.add(f"assert-removed: {where}")
+    if after.cases < before.cases:
+        items.add(f"cases-removed: {where}")
+    if after.skips > before.skips:
+        items.add(f"skip-added: {where}")
+    for key, values in before.tolerances.items():
+        # A tolerance that went with a removed assertion is part of that item; the ones that
+        # remain must still not be looser.
+        if _loosened(
+            values,
+            after.tolerances.get(key, []),
+            removed=after.asserts < before.asserts,
+            base_calls=before.calls,
+            head_calls=after.calls,
+        ):
+            items.add(f"tolerance-loosened: {where} {key}")
+    return items
+
+
+def _is_new_test(name: str) -> bool:
+    """Whether a function the pull request adds is a test, or lies in a test class it adds."""
+    return name.split(".", 1)[0].lower().startswith("test")
+
+
+def _added_skips(label: str, scan: _TestScan, known: dict[str, _Function], *, new_file: bool) -> set[str]:
+    """Skips in what the pull request adds that can reach existing tests.
+
+    A test or test class it adds may skip itself. Any other function it adds (a fixture, a helper,
+    a hook) can skip existing tests, and so can anything in a ``conftest.py`` it adds; a test
+    module it adds reaches only its own tests.
+    """
+    if new_file and Path(label).name != "conftest.py":
+        return set()
+    return {
+        f"skip-added: {label}::{name}"
+        for name, function in scan.functions.items()
+        if function.skips and name not in known and (new_file or not _is_new_test(name))
+    }
+
+
+def _test_items(base: Path, head: Path, directories: list[str]) -> set[str]:
+    items: set[str] = set()
+    head_tests = _python_files(head, directories)
+    base_tests = _python_files(base, directories)
+    for label, base_path in base_tests.items():
+        base_scan = scan_tests(base_path, label)
+        if label not in head_tests:  # the whole file is gone: name what it held
+            for name, before in base_scan.functions.items():
+                if name != "<module>":
+                    items |= _compare_function(f"{label}::{name}", before, None)
+            continue
+        head_scan = scan_tests(head_tests[label], label)
+        for name, before in base_scan.functions.items():
+            items |= _compare_function(f"{label}::{name}", before, head_scan.functions.get(name))
+        items |= _added_skips(label, head_scan, base_scan.functions, new_file=False)
+    for label, head_path in head_tests.items():
+        if label not in base_tests:
+            items |= _added_skips(label, scan_tests(head_path, label), {}, new_file=True)
+    return items
+
+
+def _suppression_items(base: Path, head: Path, directories: list[str]) -> set[str]:
+    items = set()
+    for label, head_path in _python_files(head, directories).items():
+        base_path = base / label
+        if suppression_count(head_path) > (suppression_count(base_path) if base_path.is_file() else 0):
+            items.add(f"suppression-added: {label}")
+    return items
+
+
+def _setting_items(base: Path, head: Path, config: dict) -> set[str]:
+    items = set()
+    base_pyproject, head_pyproject = read_toml(base / "pyproject.toml"), read_toml(head / "pyproject.toml")
+    for table in config["settings"]:
+        before = _lookup(base_pyproject, table)
+        if before is not None and _lookup(head_pyproject, table) != before:
+            items.add(f"setting-changed: pyproject.toml [{table}]")
+    for pattern in config["files"]:
+        for base_path in sorted(base.glob(pattern)):
+            label = base_path.relative_to(base).as_posix()
+            head_path = head / label
+            if not head_path.is_file() or _normalise(head_path.read_text()) != _normalise(base_path.read_text()):
+                items.add(f"setting-changed: {label}")
+    for table in config["dependencies"]:
+        before, after = _lookup(base_pyproject, table), _lookup(head_pyproject, table)
+        if not isinstance(before, dict):
+            continue
+        after = after if isinstance(after, dict) else {}
+        for group, requirements in before.items():
+            kept = {_package(r) for r in (after.get(group) or [])}
+            items |= {f"dependency-removed: {group} {p}" for p in {_package(r) for r in requirements} - kept - {None}}
+    return items
+
+
+def find_items(base: Path, head: Path, config: dict) -> list[str]:
+    """Every way the code under test weakens the checks of the base branch, as sorted item strings."""
+    items = _test_items(base, head, config["tests"])
+    items |= _suppression_items(base, head, config["src"])
+    items |= _setting_items(base, head, config)
+    return sorted(items)
+
+
+def code_changes(base: Path, head: Path, directories: list[str]) -> list[str]:
+    """Files under *directories* whose code differs; Python files are compared by syntax tree."""
+    changed = []
+    labels: set[str] = set()
+    for root in (base, head):
+        for name in directories:
+            for path in (root / name).rglob("*"):
+                if path.is_file() and "__pycache__" not in path.parts:
+                    labels.add(path.relative_to(root).as_posix())
+    for label in sorted(labels):
+        base_path, head_path = base / label, head / label
+        if not (base_path.is_file() and head_path.is_file()):
+            changed.append(label)
+        elif label.endswith(".py"):
+            if ast.dump(_parse(base_path, label)) != ast.dump(_parse(head_path, label)):
+                changed.append(label)
+        elif base_path.read_bytes() != head_path.read_bytes():
+            changed.append(label)
+    return changed
+
+
+# --- the record and the verdict ------------------------------------------------------------------
+
+
+def read_record(path: Path) -> list[dict[str, str]]:
+    """The entries of a spec-change record, validated: each has a non-empty ``item`` and ``reason``."""
+    entries = read_toml(path).get("change", [])
+    if not isinstance(entries, list):
+        raise UsageError(f"{path.name}: 'change' must be an array of tables ([[change]])")
+    for number, entry in enumerate(entries, start=1):
+        if not isinstance(entry, dict) or set(entry) != {"item", "reason"}:
+            raise UsageError(f"{path.name}: change {number} must have exactly the keys 'item' and 'reason'")
+        if not all(isinstance(entry[key], str) and entry[key].strip() for key in ("item", "reason")):
+            raise UsageError(f"{path.name}: change {number} needs a non-empty item and reason")
+    return entries
+
+
+def judge(items: list[str], changed_code: list[str], base_record: list[dict], head_record: list[dict]) -> list[str]:
+    """Problems with a pull request, given its items, its code changes and both records."""
+    if head_record[: len(base_record)] != base_record:
+        return ["the spec-change record may only gain entries: those on the base branch must stay as they are"]
+    declared = [entry["item"] for entry in head_record[len(base_record) :]]
+    problems = []
+    repeated = sorted(item for item, count in Counter(declared).items() if count > 1)
+    if repeated:
+        problems.append(f"declared more than once: {', '.join(repeated)}")
+    undeclared = sorted(set(items) - set(declared))
+    if undeclared:
+        problems.append("weakens the checks without declaring it in the spec-change record: " + "; ".join(undeclared))
+    absent = sorted(set(declared) - set(items))
+    if absent:
+        problems.append("declared in the spec-change record but not in this change: " + "; ".join(absent))
+    if (items or declared) and changed_code:
+        problems.append(
+            "a change that weakens the checks must not also change code; split it into two pull requests "
+            f"(code changed: {', '.join(changed_code)})"
+        )
+    return problems
+
+
+def refuse_outside_links(root: Path, config: dict) -> None:
+    """Raise :class:`UsageError` if a path the check reads under *root* is a link to outside it.
+
+    The paths read are the source and test directories, ``pyproject.toml``, the record and the
+    watched files; anything else in the checkout (a virtual environment, say) is not looked at.
+    """
+    top = root.resolve()
+    paths = [root / "pyproject.toml", root / config["record"]]
+    for pattern in config["files"]:
+        paths += sorted(root.glob(pattern))
+    for name in (*config["src"], *config["tests"]):
+        directory = root / name
+        paths.append(directory)
+        if directory.is_dir() and not directory.is_symlink():
+            for parent, names, files in os.walk(directory):
+                paths += [Path(parent, entry) for entry in (*names, *files)]
+    for path in paths:
+        parts = path.relative_to(root).parts
+        for depth in range(1, len(parts) + 1):
+            step = root.joinpath(*parts[:depth])
+            if step.is_symlink() and not step.resolve().is_relative_to(top):
+                raise UsageError(f"{step.relative_to(root).as_posix()} is a link to outside the checkout")
+
+
+def run(base: Path, head: Path) -> int:
+    """Compare *head* with *base* and print the verdict. Returns an exit status."""
+    config = load_config(read_toml(base / "pyproject.toml"))
+    refuse_outside_links(head, config)
+    items = find_items(base, head, config)
+    changed = code_changes(base, head, config["src"])
+    record = config["record"]
+    problems = judge(items, changed, read_record(base / record), read_record(head / record))
+    for item in items:
+        print(f"item: {item}")
+    for problem in problems:
+        print(f"error: {problem}", file=sys.stderr)
+    if not problems:
+        print(f"{len(items)} item(s), each declared in {record}" if items else "no weakening of the checks found")
+    return 1 if problems else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Command-line entry point."""
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--base", type=Path, required=True, help="checkout of the base branch")
+    parser.add_argument("--head", type=Path, required=True, help="checkout of the code under test")
+    args = parser.parse_args(argv)
+    try:
+        return run(args.base.resolve(), args.head.resolve())
+    except UsageError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

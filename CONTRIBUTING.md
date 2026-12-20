@@ -113,10 +113,33 @@ submitting a pull request—this guide will help you get started.
 
     To change behaviour that existing tests pin down, use two pull requests:
 
-    1. A pull request that changes only tests (nothing under `src/`): it loosens or removes the
-       assertions that pin the old behaviour, and lists each such change, with its reason, in the
-       spec-change record (`tests/spec_changes.toml`).
+    1. A pull request that changes no code under `src/` (comments aside): it loosens or removes the
+       assertions that pin the old behaviour, and adds one entry per change, with its reason, to
+       the spec-change record (`tests/spec_changes.toml`).
     2. A pull request that changes the code and adds tests for the new behaviour.
+
+    The **Spec changes** check (`scripts/spec_check.py`) enforces the first step. It compares the
+    pull request with `main` and lists every way it weakens the checks: a removed or renamed test,
+    a removed assertion or parametrized case, an added skip or xfail, a loosened tolerance, an added
+    `# noqa`, `# type: ignore` or `# pyright: ignore` comment, a changed checker setting
+    (`[tool.pytest]`, `[tool.coverage]`, `[tool.ruff]`, ... in `pyproject.toml`, the pre-commit
+    configuration, the workflows; version pins excepted) or a package removed from a dependency
+    group. The check fails if any of these is not declared in the record, if the record declares
+    something the pull request does not do, if the pull request also changes code, or if it edits
+    or removes an entry already on `main`. An entry names the item exactly as the check prints it:
+
+    ```toml
+    [[change]]
+    item = "assert-removed: tests/test_sampling_grid.py::test_split_index_reconstructs_the_time"
+    reason = "The split now floors instead of rounding; test_split_index_floors pins the new rule."
+    ```
+
+    To see the items of your branch before you push, with `main` merged into it:
+
+    ```shell
+    UV_PYTHON=3.13 uv run --no-project python ../gwmock-data-main/scripts/spec_check.py \
+        --base ../gwmock-data-main --head .
+    ```
 
 8. Open a Pull Request
 

@@ -1,0 +1,640 @@
+"""Tests for scripts/spec_check.py, which requires every weakening of the checks to be declared."""
+
+from __future__ import annotations
+
+import shutil
+import tomllib
+from pathlib import Path
+
+import pytest
+import spec_check
+
+TEST_FILE = """\
+import numpy as np
+import pytest
+
+POSITION_TOLERANCE = 1e-9
+
+
+def _close(a, b):
+    assert np.allclose(a, b, rtol=0.0, atol=1e-12)
+
+
+@pytest.mark.parametrize("n", [1, 2, 3])
+def test_grid(n):
+    assert n > 0
+    np.testing.assert_allclose(n, n, atol=0.0)
+    with pytest.raises(ValueError):
+        raise ValueError
+
+
+class TestSplit:
+    def test_split(self):
+        assert 1 == 1
+"""
+
+PYPROJECT = """\
+[tool.ruff]
+line-length = 120
+
+[tool.coverage.report]
+fail_under = 90
+
+[dependency-groups]
+dev = ["pytest>=9", "h5py>=3.16; python_version < '3.15'"]
+"""
+
+WORKFLOW = """\
+jobs:
+    test:
+        steps:
+            - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+            - run: pytest
+"""
+
+PRE_COMMIT = """\
+repos:
+    - repo: https://github.com/astral-sh/ruff-pre-commit
+      rev: v0.17.8
+      hooks:
+          - id: ruff
+"""
+
+
+def _write(root: Path, relative: str, text: str) -> None:
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+@pytest.fixture
+def trees(tmp_path: Path) -> tuple[Path, Path]:
+    """A base and a head checkout, identical until a test changes the head."""
+    base, head = tmp_path / "base", tmp_path / "head"
+    for root in (base, head):
+        _write(root, "pyproject.toml", PYPROJECT)
+        _write(root, "src/pkg/__init__.py", "VALUE = 1  # noqa: E501\n")
+        _write(root, "src/pkg/data.txt", "data\n")
+        _write(root, "tests/test_grid.py", TEST_FILE)
+        _write(root, "tests/spec_changes.toml", "# record\n")
+        _write(root, ".github/workflows/ci.yml", WORKFLOW)
+        _write(root, ".pre-commit-config.yaml", PRE_COMMIT)
+    return base, head
+
+
+def _items(trees: tuple[Path, Path]) -> list[str]:
+    base, head = trees
+    return spec_check.find_items(base, head, spec_check.load_config({}))
+
+
+def _edit(trees: tuple[Path, Path], relative: str, old: str, new: str) -> None:
+    path = trees[1] / relative
+    text = path.read_text()
+    assert old in text, old
+    path.write_text(text.replace(old, new, 1))
+
+
+# --- each kind of item, and the unweakened change beside it ----------------------------------------
+
+
+def test_an_unchanged_tree_has_no_items(trees: tuple[Path, Path]) -> None:
+    """An unchanged tree has no items."""
+    assert _items(trees) == []
+
+
+def test_a_removed_test_is_an_item(trees: tuple[Path, Path]) -> None:
+    """A removed test is an item."""
+    _edit(trees, "tests/test_grid.py", "    def test_split(self):\n        assert 1 == 1\n", "    pass\n")
+    assert _items(trees) == ["test-removed: tests/test_grid.py::TestSplit.test_split"]
+
+
+def test_a_renamed_test_is_an_item_and_an_added_test_is_not(trees: tuple[Path, Path]) -> None:
+    """A renamed test is an item and an added test is not."""
+    _edit(trees, "tests/test_grid.py", "def test_split(self)", "def test_split_renamed(self)")
+    _write(trees[1], "tests/test_new.py", "def test_new():\n    assert True\n")
+    assert _items(trees) == ["test-removed: tests/test_grid.py::TestSplit.test_split"]
+
+
+def test_a_deleted_test_file_lists_each_of_its_tests(trees: tuple[Path, Path]) -> None:
+    """A deleted test file lists each of its tests."""
+    (trees[1] / "tests/test_grid.py").unlink()
+    assert _items(trees) == [
+        "assert-removed: tests/test_grid.py::_close",
+        "test-removed: tests/test_grid.py::TestSplit.test_split",
+        "test-removed: tests/test_grid.py::test_grid",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("    assert n > 0\n", ""),
+        ("    np.testing.assert_allclose(n, n, atol=0.0)\n", ""),
+        ("    with pytest.raises(ValueError):\n        raise ValueError\n", ""),
+    ],
+    ids=["assert", "assert-call", "raises"],
+)
+def test_a_removed_assertion_is_an_item(trees: tuple[Path, Path], old: str, new: str) -> None:
+    """A removed assertion is an item."""
+    _edit(trees, "tests/test_grid.py", old, new)
+    items = _items(trees)
+    assert "assert-removed: tests/test_grid.py::test_grid" in items
+
+
+def test_a_replaced_or_added_assertion_is_not_an_item(trees: tuple[Path, Path]) -> None:
+    """A replaced or added assertion is not an item."""
+    _edit(trees, "tests/test_grid.py", "    assert n > 0\n", "    assert n >= 1\n    assert n < 4\n")
+    assert _items(trees) == []
+
+
+def test_a_tolerance_removed_with_its_assertion_is_part_of_that_item(trees: tuple[Path, Path]) -> None:
+    """Removing an assertion that carried a tolerance gives one item, not one per tolerance."""
+    _edit(trees, "tests/test_grid.py", "    np.testing.assert_allclose(n, n, atol=0.0)\n", "")
+    assert _items(trees) == ["assert-removed: tests/test_grid.py::test_grid"]
+
+
+def test_a_tolerance_loosened_beside_a_removed_assertion_is_still_an_item(trees: tuple[Path, Path]) -> None:
+    """A raised tolerance is reported even when the same function also lost an assertion."""
+    _edit(trees, "tests/test_grid.py", "    assert n > 0\n", "")
+    _edit(trees, "tests/test_grid.py", "atol=0.0)", "atol=1e-3)")
+    assert _items(trees) == [
+        "assert-removed: tests/test_grid.py::test_grid",
+        "tolerance-loosened: tests/test_grid.py::test_grid atol",
+    ]
+
+
+@pytest.fixture
+def two_tolerances(trees: tuple[Path, Path]) -> tuple[Path, Path]:
+    """A test with two assertions that each set ``atol``, on both sides."""
+    for root in trees:
+        _write(
+            root,
+            "tests/test_two.py",
+            "import numpy as np\n\n\ndef test_two():\n"
+            "    assert np.allclose(1, 1, atol=1e-12)\n"
+            "    assert np.allclose(2, 2, atol=1e-12)\n",
+        )
+    return trees
+
+
+def test_a_tolerance_raised_beside_a_removed_assertion_is_an_item(two_tolerances: tuple[Path, Path]) -> None:
+    """Removing one assertion does not hide a raised tolerance on the other."""
+    _edit(two_tolerances, "tests/test_two.py", "    assert np.allclose(1, 1, atol=1e-12)\n", "")
+    _edit(two_tolerances, "tests/test_two.py", "atol=1e-12)", "atol=1e-3)")
+    assert _items(two_tolerances) == [
+        "assert-removed: tests/test_two.py::test_two",
+        "tolerance-loosened: tests/test_two.py::test_two atol",
+    ]
+
+
+def test_a_tolerance_kept_beside_a_removed_assertion_is_not_an_item(two_tolerances: tuple[Path, Path]) -> None:
+    """Removing one assertion while the other keeps its tolerance is only the removal."""
+    _edit(two_tolerances, "tests/test_two.py", "    assert np.allclose(1, 1, atol=1e-12)\n", "")
+    assert _items(two_tolerances) == ["assert-removed: tests/test_two.py::test_two"]
+
+
+def _two_calls(trees: tuple[Path, Path], base: str, head: str) -> list[str]:
+    """The items of a test whose two-assertion body *base* becomes *head*."""
+    for root, body in zip(trees, (base, head), strict=True):
+        _write(root, "tests/test_two.py", "import numpy as np\n\n\ndef test_two(x, y):\n" + body)
+    return _items(trees)
+
+
+def test_a_tolerance_is_compared_with_its_own_call(trees: tuple[Path, Path]) -> None:
+    """Removing the assertion with the larger tolerance does not hide raising the smaller one."""
+    base = "    assert np.allclose(x, 1, atol=1e-3)\n    assert np.allclose(y, 2, atol=1e-9)\n"
+    assert _two_calls(trees, base, "    assert np.allclose(y, 2, atol=1e-6)\n") == [
+        "assert-removed: tests/test_two.py::test_two",
+        "tolerance-loosened: tests/test_two.py::test_two atol",
+    ]
+
+
+def test_tolerances_of_calls_edited_in_place_are_compared_in_order(trees: tuple[Path, Path]) -> None:
+    """Editing both assertions' arguments while keeping their tolerances is not an item."""
+    base = "    assert np.allclose(x, 1, atol=1e-3)\n    assert np.allclose(y, 2, atol=1e-9)\n"
+    head = "    assert np.allclose(x + 0, 1, atol=1e-3)\n    assert np.allclose(y + 0, 2, atol=1e-9)\n"
+    assert _two_calls(trees, base, head) == []
+    head = "    assert np.allclose(x + 0, 1, atol=1e-3)\n    assert np.allclose(y + 0, 2, atol=1e-6)\n"
+    assert _two_calls(trees, base, head) == ["tolerance-loosened: tests/test_two.py::test_two atol"]
+
+
+def test_a_tightened_number_beside_an_unchanged_expression_is_not_an_item(trees: tuple[Path, Path]) -> None:
+    """A tolerance that is not a number does not stop the number beside it from being lowered."""
+    base = "    assert np.allclose(x, 1, atol=TOL)\n    assert np.allclose(y, 2, atol=1e-6)\n"
+    head = "    assert np.allclose(x, 1, atol=TOL)\n    assert np.allclose(y, 2, atol=1e-9)\n"
+    assert _two_calls(trees, base, head) == []
+
+
+@pytest.mark.parametrize(
+    ("head", "items"),
+    [
+        ("    assert np.allclose(x, y, atol=1e-6)\n", ["tolerance-loosened: tests/test_two.py::test_two atol"]),
+        ("    assert np.allclose(x, y, atol=1e-3)\n", []),
+        ("    assert np.allclose(x, y, atol=1e-9)\n", []),
+    ],
+    ids=["raised-survivor", "kept-looser", "kept-tighter"],
+)
+def test_identical_calls_losing_one_compare_the_survivor_with_the_tightest(
+    trees: tuple[Path, Path], head: str, items: list[str]
+) -> None:
+    """A surviving identical call keeps a value it had, or goes no higher than the tightest."""
+    base = "    assert np.allclose(x, y, atol=1e-3)\n    assert np.allclose(x, y, atol=1e-9)\n"
+    assert _two_calls(trees, base, head) == ["assert-removed: tests/test_two.py::test_two", *items]
+
+
+def test_an_added_assertion_beside_an_edited_one_is_not_an_item(trees: tuple[Path, Path]) -> None:
+    """Editing a call's arguments while adding an assertion with a looser tolerance is not an item."""
+    base = "    assert np.allclose(x, 1, atol=1e-3)\n    assert np.allclose(y, 2, atol=1e-9)\n"
+    head = (
+        "    assert np.allclose(x, 1, atol=1e-3)\n    assert np.allclose(y + 0, 2, atol=1e-9)\n"
+        "    assert np.allclose(x, 3, atol=1e-2)\n"
+    )
+    assert _two_calls(trees, base, head) == []
+    head = head.replace("y + 0, 2, atol=1e-9", "y + 0, 2, atol=1e-6")
+    assert _two_calls(trees, base, head) == ["tolerance-loosened: tests/test_two.py::test_two atol"]
+
+
+def test_an_edited_call_is_compared_with_the_call_it_resembles(trees: tuple[Path, Path]) -> None:
+    """An edited call taking the value of another, removed call is still a raised tolerance."""
+    base = "    assert np.allclose(x, 1, atol=1e-9)\n    assert np.allclose(y, 2, atol=1e-6)\n"
+    head = "    assert np.allclose(x + 0, 1, atol=1e-6)\n"
+    assert _two_calls(trees, base, head) == [
+        "assert-removed: tests/test_two.py::test_two",
+        "tolerance-loosened: tests/test_two.py::test_two atol",
+    ]
+    head = "    assert np.allclose(y + 0, 2, atol=1e-6)\n"
+    assert _two_calls(trees, base, head) == ["assert-removed: tests/test_two.py::test_two"]
+
+
+def test_a_tolerance_dropped_from_a_kept_call_beside_an_added_one_is_an_item(trees: tuple[Path, Path]) -> None:
+    """A call that keeps its place but loses its tolerance is not paired with an added call."""
+    base = "    assert np.allclose(x, y, atol=0.0)\n"
+    head = "    assert np.allclose(x, y)\n    assert np.allclose(x, 2, atol=0.0)\n"
+    assert _two_calls(trees, base, head) == ["tolerance-loosened: tests/test_two.py::test_two atol"]
+
+
+def test_a_removed_assertion_in_a_helper_is_an_item(trees: tuple[Path, Path]) -> None:
+    """A removed assertion in a helper is an item."""
+    _edit(trees, "tests/test_grid.py", "    assert np.allclose(a, b, rtol=0.0, atol=1e-12)\n", "    pass\n")
+    assert "assert-removed: tests/test_grid.py::_close" in _items(trees)
+
+
+def test_a_removed_parametrize_case_is_an_item_and_an_added_one_is_not(trees: tuple[Path, Path]) -> None:
+    """A removed parametrize case is an item and an added one is not."""
+    _edit(trees, "tests/test_grid.py", "[1, 2, 3]", "[1, 2, 3, 4]")
+    assert _items(trees) == []
+    _edit(trees, "tests/test_grid.py", "[1, 2, 3, 4]", "[1, 2]")
+    assert _items(trees) == ["cases-removed: tests/test_grid.py::test_grid"]
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("@pytest.mark.parametrize", '@pytest.mark.skip(reason="later")\n@pytest.mark.parametrize'),
+        ("@pytest.mark.parametrize", "@pytest.mark.xfail\n@pytest.mark.parametrize"),
+        ("    assert n > 0\n", '    pytest.importorskip("h5py")\n    assert n > 0\n'),
+        ("    assert n > 0\n", '    pytest.skip("not now")\n    assert n > 0\n'),
+    ],
+    ids=["skip-marker", "xfail-marker", "importorskip", "skip-call"],
+)
+def test_an_added_skip_is_an_item(trees: tuple[Path, Path], old: str, new: str) -> None:
+    """An added skip is an item."""
+    _edit(trees, "tests/test_grid.py", old, new)
+    assert _items(trees) == ["skip-added: tests/test_grid.py::test_grid"]
+
+
+def test_a_skip_added_to_an_existing_test_class_is_an_item(trees: tuple[Path, Path]) -> None:
+    """A skip marker on a class the base branch has reaches every test in it."""
+    _edit(trees, "tests/test_grid.py", "class TestSplit:", '@pytest.mark.skip(reason="later")\nclass TestSplit:')
+    assert _items(trees) == ["skip-added: tests/test_grid.py::TestSplit"]
+
+
+@pytest.mark.parametrize(
+    ("relative", "text", "item"),
+    [
+        (
+            "tests/conftest.py",
+            'import pytest\n\n\ndef pytest_runtest_setup(item):\n    pytest.skip("off")\n',
+            "skip-added: tests/conftest.py::pytest_runtest_setup",
+        ),
+        (
+            "tests/conftest.py",
+            'import pytest\n\npytest.skip("off", allow_module_level=True)\n',
+            "skip-added: tests/conftest.py::<module>",
+        ),
+        (
+            "tests/io/conftest.py",
+            'import pytest\n\n\n@pytest.fixture(autouse=True)\ndef _off():\n    pytest.skip("off")\n',
+            "skip-added: tests/io/conftest.py::_off",
+        ),
+    ],
+    ids=["hook", "module", "autouse-fixture"],
+)
+def test_a_skip_in_an_added_conftest_is_an_item(trees: tuple[Path, Path], relative: str, text: str, item: str) -> None:
+    """A conftest.py the pull request adds reaches existing tests."""
+    _write(trees[1], relative, text)
+    assert _items(trees) == [item]
+
+
+def test_a_skip_in_an_added_helper_or_fixture_of_an_existing_file_is_an_item(trees: tuple[Path, Path]) -> None:
+    """A helper or fixture added to an existing test module can skip the tests already there."""
+    _edit(
+        trees,
+        "tests/test_grid.py",
+        "class TestSplit:",
+        '@pytest.fixture(autouse=True)\ndef _off():\n    pytest.skip("off")\n\n\nclass TestSplit:',
+    )
+    assert _items(trees) == ["skip-added: tests/test_grid.py::_off"]
+
+
+def test_a_skip_in_an_added_test_class_is_not_an_item(trees: tuple[Path, Path]) -> None:
+    """A test class the pull request adds may skip its own tests, fixtures included."""
+    _edit(
+        trees,
+        "tests/test_grid.py",
+        "class TestSplit:",
+        '@pytest.mark.skipif(True, reason="")\nclass TestNew:\n'
+        '    @pytest.fixture(autouse=True)\n    def _need(self):\n        pytest.importorskip("h5py")\n\n'
+        "    def test_new(self):\n        assert True\n\n\nclass TestSplit:",
+    )
+    assert _items(trees) == []
+
+
+def test_a_module_level_skip_is_an_item(trees: tuple[Path, Path]) -> None:
+    """A module level skip is an item."""
+    _edit(
+        trees,
+        "tests/test_grid.py",
+        "import pytest\n",
+        'import pytest\n\npytestmark = pytest.mark.skipif(True, reason="")\n',
+    )
+    assert _items(trees) == ["skip-added: tests/test_grid.py::<module>"]
+
+
+def test_a_skip_in_an_added_test_is_not_an_item(trees: tuple[Path, Path]) -> None:
+    """A skip in an added test is not an item."""
+    _write(
+        trees[1],
+        "tests/test_new.py",
+        'import pytest\n\nh5py = pytest.importorskip("h5py")\n\ndef test_new():\n    assert h5py\n',
+    )
+    _edit(
+        trees,
+        "tests/test_grid.py",
+        "class TestSplit:",
+        'def test_more():\n    pytest.importorskip("h5py")\n\n\nclass TestSplit:',
+    )
+    assert _items(trees) == []
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "item"),
+    [
+        ("atol=1e-12", "atol=1e-6", "_close atol"),
+        ("rtol=0.0, ", "", "_close rtol"),
+        ("atol=0.0)", "atol=TOL)", "test_grid atol"),
+        ("POSITION_TOLERANCE = 1e-9", "POSITION_TOLERANCE = 1e-3", "<module> POSITION_TOLERANCE"),
+    ],
+    ids=["raised", "removed", "not-a-number", "constant"],
+)
+def test_a_loosened_tolerance_is_an_item(trees: tuple[Path, Path], old: str, new: str, item: str) -> None:
+    """A loosened tolerance is an item."""
+    _edit(trees, "tests/test_grid.py", old, new)
+    assert _items(trees) == [f"tolerance-loosened: tests/test_grid.py::{item}"]
+
+
+def test_a_tightened_tolerance_is_not_an_item(trees: tuple[Path, Path]) -> None:
+    """A tightened tolerance is not an item."""
+    _edit(trees, "tests/test_grid.py", "atol=1e-12", "atol=0.0")
+    _edit(trees, "tests/test_grid.py", "POSITION_TOLERANCE = 1e-9", "POSITION_TOLERANCE = 1e-12")
+    assert _items(trees) == []
+
+
+def test_an_added_suppression_comment_is_an_item(trees: tuple[Path, Path]) -> None:
+    """An added suppression comment is an item."""
+    _write(trees[1], "src/pkg/__init__.py", "VALUE = 1  # noqa: E501\nOTHER = 2  # type: ignore[assignment]\n")
+    assert _items(trees) == ["suppression-added: src/pkg/__init__.py"]
+
+
+def test_a_moved_or_removed_suppression_comment_is_not_an_item(trees: tuple[Path, Path]) -> None:
+    """A moved or removed suppression comment is not an item."""
+    _write(trees[1], "src/pkg/__init__.py", "# the value\nVALUE = 1\n")
+    assert _items(trees) == []
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "item"),
+    [
+        ("line-length = 120", "line-length = 200", "pyproject.toml [tool.ruff]"),
+        ("fail_under = 90", "fail_under = 80", "pyproject.toml [tool.coverage]"),
+        ("[tool.coverage.report]\nfail_under = 90\n", "", "pyproject.toml [tool.coverage]"),
+    ],
+    ids=["ruff", "coverage-baseline", "coverage-removed"],
+)
+def test_a_changed_checker_table_is_an_item(trees: tuple[Path, Path], old: str, new: str, item: str) -> None:
+    """A changed checker table is an item."""
+    _edit(trees, "pyproject.toml", old, new)
+    assert _items(trees) == [f"setting-changed: {item}"]
+
+
+def test_an_added_checker_table_is_not_an_item(trees: tuple[Path, Path]) -> None:
+    """An added checker table is not an item."""
+    _edit(trees, "pyproject.toml", "[tool.ruff]", '[tool.pyright]\ntypeCheckingMode = "strict"\n\n[tool.ruff]')
+    assert _items(trees) == []
+
+
+def test_a_changed_workflow_or_hook_configuration_is_an_item(trees: tuple[Path, Path]) -> None:
+    """A changed workflow or hook configuration is an item."""
+    _edit(trees, ".github/workflows/ci.yml", "- run: pytest", "- run: pytest || true")
+    _edit(trees, ".pre-commit-config.yaml", "          - id: ruff\n", "          - id: ruff-format\n")
+    assert _items(trees) == ["setting-changed: .github/workflows/ci.yml", "setting-changed: .pre-commit-config.yaml"]
+
+
+def test_a_removed_workflow_is_an_item(trees: tuple[Path, Path]) -> None:
+    """A removed workflow is an item."""
+    (trees[1] / ".github/workflows/ci.yml").unlink()
+    assert _items(trees) == ["setting-changed: .github/workflows/ci.yml"]
+
+
+def test_version_pin_updates_are_not_items(trees: tuple[Path, Path]) -> None:
+    """Version pin updates are not items."""
+    _edit(trees, ".github/workflows/ci.yml", "d23441a48e516b6c34aea4fa41551a30e30af803 # v6", "0" * 40 + " # v6.1")
+    _edit(trees, ".pre-commit-config.yaml", "rev: v0.17.8", "rev: v0.18.0")
+    _edit(trees, "pyproject.toml", '"pytest>=9"', '"pytest>=9.3"')
+    _write(trees[1], ".github/workflows/new.yml", "jobs: {}\n")
+    assert _items(trees) == []
+
+
+def test_a_removed_test_dependency_is_an_item(trees: tuple[Path, Path]) -> None:
+    """A removed test dependency is an item."""
+    _edit(trees, "pyproject.toml", ", \"h5py>=3.16; python_version < '3.15'\"", "")
+    assert _items(trees) == ["dependency-removed: dev h5py"]
+
+
+# --- code changes ----------------------------------------------------------------------------------
+
+
+def test_comments_and_formatting_are_not_code_changes(trees: tuple[Path, Path]) -> None:
+    """Comments and formatting are not code changes."""
+    base, head = trees
+    _write(head, "src/pkg/__init__.py", "# a comment\nVALUE = (\n    1\n)  # type: ignore\n")
+    assert spec_check.code_changes(base, head, ["src"]) == []
+
+
+def test_code_changes_lists_changed_added_and_removed_files(trees: tuple[Path, Path]) -> None:
+    """Code changes lists changed added and removed files."""
+    base, head = trees
+    _write(head, "src/pkg/__init__.py", "VALUE = 2\n")
+    _write(head, "src/pkg/new.py", "")
+    (head / "src/pkg/data.txt").unlink()
+    assert spec_check.code_changes(base, head, ["src"]) == ["src/pkg/__init__.py", "src/pkg/data.txt", "src/pkg/new.py"]
+
+
+# --- the verdict -----------------------------------------------------------------------------------
+
+ITEM = "assert-removed: tests/test_grid.py::test_grid"
+OLD = {"item": "test-removed: tests/test_old.py::test_old", "reason": "superseded"}
+
+
+def test_judge_passes_a_declared_weakening_without_code_changes() -> None:
+    """Judge passes a declared weakening without code changes."""
+    assert spec_check.judge([ITEM], [], [OLD], [OLD, {"item": ITEM, "reason": "why"}]) == []
+
+
+def test_judge_passes_a_code_change_without_items() -> None:
+    """Judge passes a code change without items."""
+    assert spec_check.judge([], ["src/pkg/__init__.py"], [OLD], [OLD]) == []
+
+
+def test_judge_fails_an_undeclared_weakening() -> None:
+    """Judge fails an undeclared weakening."""
+    (problem,) = spec_check.judge([ITEM], [], [OLD], [OLD])
+    assert problem == f"weakens the checks without declaring it in the spec-change record: {ITEM}"
+
+
+def test_judge_fails_a_declared_item_the_change_lacks() -> None:
+    """Judge fails a declared item the change lacks."""
+    (problem,) = spec_check.judge([], [], [], [{"item": ITEM, "reason": "why"}])
+    assert problem == f"declared in the spec-change record but not in this change: {ITEM}"
+
+
+def test_judge_fails_a_declared_weakening_that_also_changes_code() -> None:
+    """Judge fails a declared weakening that also changes code."""
+    (problem,) = spec_check.judge([ITEM], ["src/pkg/__init__.py"], [], [{"item": ITEM, "reason": "why"}])
+    assert problem.startswith("a change that weakens the checks must not also change code")
+    assert "src/pkg/__init__.py" in problem
+
+
+def test_judge_fails_a_record_that_loses_or_edits_an_entry() -> None:
+    """Judge fails a record that loses or edits an entry."""
+    edited = {"item": OLD["item"], "reason": "changed"}
+    for head_record in ([], [edited], [{"item": ITEM, "reason": "why"}, OLD]):
+        (problem,) = spec_check.judge([], [], [OLD], head_record)
+        assert problem.startswith("the spec-change record may only gain entries")
+
+
+def test_judge_fails_an_item_declared_twice() -> None:
+    """Judge fails an item declared twice."""
+    entry = {"item": ITEM, "reason": "why"}
+    assert spec_check.judge([ITEM], [], [], [entry, entry]) == [f"declared more than once: {ITEM}"]
+
+
+# --- inputs ----------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ('[[change]]\nitem = "x"\n', "exactly the keys"),
+        ('[[change]]\nitem = "x"\nreason = " "\n', "non-empty"),
+        ('[[change]]\nitem = "x"\nreason = "y"\nextra = 1\n', "exactly the keys"),
+        ('change = "x"\n', "array of tables"),
+        ("[[change]\n", "not valid TOML"),
+    ],
+)
+def test_read_record_rejects_a_malformed_record(tmp_path: Path, text: str, message: str) -> None:
+    """Read record rejects a malformed record."""
+    path = tmp_path / "spec_changes.toml"
+    path.write_text(text)
+    with pytest.raises(spec_check.UsageError, match=message):
+        spec_check.read_record(path)
+
+
+def test_load_config_validates_the_table() -> None:
+    """Load config validates the table."""
+    assert spec_check.load_config({})["record"] == "tests/spec_changes.toml"
+    assert spec_check.load_config({"tool": {"spec-check": {"src": ["lib"]}}})["src"] == ["lib"]
+    with pytest.raises(spec_check.UsageError, match="unknown"):
+        spec_check.load_config({"tool": {"spec-check": {"source": ["lib"]}}})
+    with pytest.raises(spec_check.UsageError, match="list of strings"):
+        spec_check.load_config({"tool": {"spec-check": {"src": "lib"}}})
+
+
+def test_main_end_to_end(trees: tuple[Path, Path], capsys: pytest.CaptureFixture[str]) -> None:
+    """Undeclared, then declared, then declared alongside a code change."""
+    base, head = trees
+    args = ["--base", str(base), "--head", str(head)]
+    _edit(trees, "tests/test_grid.py", "    assert n > 0\n", "")
+    assert spec_check.main(args) == 1
+    _write(head, "tests/spec_changes.toml", f'# record\n[[change]]\nitem = "{ITEM}"\nreason = "covered elsewhere"\n')
+    assert spec_check.main(args) == 0
+    assert "1 item(s), each declared" in capsys.readouterr().out
+    _write(head, "src/pkg/__init__.py", "VALUE = 2\n")
+    assert spec_check.main(args) == 1
+    assert "must not also change code" in capsys.readouterr().err
+
+
+def test_main_refuses_a_link_out_of_the_checkout(trees: tuple[Path, Path], capsys: pytest.CaptureFixture[str]) -> None:
+    """A record linked to the base checkout's copy cannot stand in for the pull request's."""
+    base, head = trees
+    record = head / "tests/spec_changes.toml"
+    record.unlink()
+    record.symlink_to(base / "tests/spec_changes.toml")
+    assert spec_check.main(["--base", str(base), "--head", str(head)]) == 2
+    assert "tests/spec_changes.toml is a link to outside the checkout" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("relative", ["tests", "tests/io", "tests/test_grid.py", ".github/workflows/ci.yml"])
+def test_main_refuses_a_linked_test_or_watched_path(
+    trees: tuple[Path, Path], capsys: pytest.CaptureFixture[str], relative: str
+) -> None:
+    """A test directory, test file or watched file linked to the base checkout is refused."""
+    base, head = trees
+    (base / "tests/io").mkdir(exist_ok=True)
+    target = head / relative
+    if target.is_dir():
+        shutil.rmtree(target)
+    elif target.exists():
+        target.unlink()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.symlink_to(base / relative)
+    assert spec_check.main(["--base", str(base), "--head", str(head)]) == 2
+    assert f"{relative} is a link to outside the checkout" in capsys.readouterr().err
+
+
+def test_links_the_check_does_not_read_or_that_stay_inside_are_allowed(trees: tuple[Path, Path]) -> None:
+    """A virtual environment's links and a link inside the checkout do not stop the check."""
+    base, head = trees
+    (head / ".venv/bin").mkdir(parents=True)
+    (head / ".venv/bin/python3").symlink_to(base / "pyproject.toml")
+    (head / "tests/test_alias.py").symlink_to(head / "tests/test_grid.py")
+    assert spec_check.main(["--base", str(base), "--head", str(head)]) == 0
+
+
+def test_the_documented_configuration_is_valid_toml() -> None:
+    """The configuration example in the script's documentation parses and loads."""
+    doc = spec_check.__doc__ or ""
+    start = doc.index("[tool.spec-check]")
+    block = doc[start : doc.index("\n\n", start)]
+    table = tomllib.loads("\n".join(line.strip() for line in block.splitlines()))
+    assert spec_check.load_config(table)["record"] == "tests/spec_changes.toml"
+
+
+def test_main_reports_an_unparsable_file_as_a_usage_error(
+    trees: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Main reports an unparsable file as a usage error."""
+    base, head = trees
+    _write(head, "tests/test_grid.py", "def broken(:\n")
+    assert spec_check.main(["--base", str(base), "--head", str(head)]) == 2
+    assert "does not parse" in capsys.readouterr().err

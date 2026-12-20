@@ -1,4 +1,10 @@
 # Spec-change record.
 #
-# A pull request that changes only tests lists here each assertion it loosens or removes, and each
-# check setting it weakens, with the reason. See "Run Tests" in CONTRIBUTING.md.
+# A pull request that weakens the checks (removes a test or an assertion, adds a skip, loosens a
+# tolerance, adds a suppression comment, relaxes a checker setting or drops a test dependency)
+# changes no code, and adds one entry here per item that scripts/spec_check.py reports, with the
+# reason. Entries are only ever added. See "Run Tests" in CONTRIBUTING.md.
+#
+# [[change]]
+# item = "assert-removed: tests/test_sampling_grid.py::test_split_index_reconstructs_the_time"
+# reason = "The split now floors instead of rounding; test_split_index_floors pins the new rule."
