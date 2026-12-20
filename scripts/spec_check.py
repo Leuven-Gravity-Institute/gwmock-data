@@ -29,8 +29,8 @@ Items, by kind:
     ``skip``, ``skipif``, ``xfail`` or ``importorskip`` from pytest or unittest, as a marker or a
     call, under whatever name it was imported or assigned as (``from pytest import skip as off``,
     ``import pytest as pt``, ``from pytest import *``, ``off = pytest.skip``). Names are followed
-    without regard to scope, so reusing such a name for something else can report a skip that is
-    not one; it cannot hide one. A skip in a test or test class the pull request adds is not an item; one in any other
+    without regard to scope or order, so reusing such a name for something else can report a skip
+    that is not one; it cannot hide one. A skip in a test or test class the pull request adds is not an item; one in any other
     function it adds (a fixture, a helper, a hook) or in a ``conftest.py`` it adds is, since it can
     skip existing tests.
 ``tolerance-loosened: <file>::<function> <name>``
@@ -262,51 +262,70 @@ def _number(node: ast.AST) -> object:
     return float(value)
 
 
-def _imported_names(tree: ast.Module) -> dict[str, list[str]]:
-    """The names a module's imports bind that stand for something else, as the dotted name they stand for.
+def _import_bindings(node: ast.AST) -> list[tuple[str, list[str]]]:
+    """The ``(name, dotted name)`` pairs an import statement binds (none for any other node)."""
+    if isinstance(node, ast.Import):
+        return [(alias.asname, alias.name.split(".")) for alias in node.names if alias.asname]
+    if not isinstance(node, ast.ImportFrom) or not node.module or node.level:
+        return []
+    pairs = []
+    for alias in node.names:
+        if alias.name != "*":
+            pairs.append((alias.asname or alias.name, [*node.module.split("."), alias.name]))
+        elif node.module in _ROOTS:
+            pairs += [(name, [node.module, name]) for name in sorted(_STAR_NAMES)]
+    return pairs
+
+
+def _imported_names(tree: ast.Module) -> dict[str, list[list[str]]]:
+    """The names a module's imports bind, each with every dotted name it is bound to.
 
     ``from pytest import skip as off`` binds ``off`` to ``pytest.skip``; ``import pytest as pt`` binds
     ``pt`` to ``pytest``; ``from pytest import *`` binds each of pytest's skip, ``raises``, ``warns``
-    and ``mark`` names to itself; ``off = pytest.skip`` binds ``off`` like an import. A binding
-    anywhere in the module counts, wherever the name is used.
+    and ``mark`` names to itself; ``off = pytest.skip`` binds ``off`` like an import. A name keeps
+    every meaning any of these gives it, in any order and anywhere in the module, so a later binding
+    of the same name cannot hide an earlier one.
     """
-    names: dict[str, list[str]] = {}
+    names: dict[str, list[list[str]]] = {}
+
+    def bind(name: str, value: list[str]) -> None:
+        if value not in names.setdefault(name, []):
+            names[name].append(value)
+
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            names.update({alias.asname: alias.name.split(".") for alias in node.names if alias.asname})
-        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
-            for alias in node.names:
-                if alias.name == "*":
-                    if node.module in _ROOTS:
-                        names.update({name: [node.module, name] for name in _STAR_NAMES if name not in names})
-                else:
-                    names[alias.asname or alias.name] = [*node.module.split("."), alias.name]
+        for name, value in _import_bindings(node):
+            bind(name, value)
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             parts = _dotted(node.value)
-            value = [*names[parts[0]], *parts[1:]] if parts and parts[0] in names else parts
-            if value and value[0] in _ROOTS and value[-1] in _STAR_NAMES:
-                names[node.targets[0].id] = value
+            values = [parts, *([*bound, *parts[1:]] for bound in names.get(parts[0], []))] if parts else []
+            for value in values:
+                if value[0] in _ROOTS and value[-1] in _STAR_NAMES:
+                    bind(node.targets[0].id, value)
     return names
 
 
 class _TestScan(ast.NodeVisitor):
     """Collect, per function, its assertions, parametrize cases, skips and tolerances."""
 
-    def __init__(self, imported: dict[str, list[str]] | None = None) -> None:
+    def __init__(self, imported: dict[str, list[list[str]]] | None = None) -> None:
         self.functions: dict[str, _Function] = {"<module>": _Function()}
         self._stack: list[str] = []
         self._imported = imported or {}
 
-    def _resolve(self, node: ast.AST) -> list[str]:
-        """The dotted name of *node*, with an imported first name replaced by what it stands for.
+    def _resolve(self, node: ast.AST) -> list[list[str]]:
+        """Every dotted name *node* may stand for.
 
-        Scopes are not followed: a name read anywhere in the module stands for what its import bound,
-        even where a function, class or comprehension binds the same name to something else. That can
-        only report a skip that is not one (to be declared), never hide one that is.
+        That is the name as written, and with its first name replaced by each thing the module binds
+        that name to. Scopes and order are not followed: a name read anywhere in the module may stand for anything
+        any binding in it gave the name, even where a function, class or comprehension binds the same
+        name to something else. That can only report a skip that is not one (to be declared), never
+        hide one that is.
         """
         parts = _dotted(node)
-        return [*self._imported[parts[0]], *parts[1:]] if parts and parts[0] in self._imported else parts
+        if not parts:
+            return []
+        return [parts, *([*bound, *parts[1:]] for bound in self._imported.get(parts[0], []))]
 
     def _key(self) -> str:
         return ".".join(self._stack) or "<module>"
@@ -344,20 +363,22 @@ class _TestScan(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
-        if node.attr in _SKIPS and {"pytest", "unittest", "mark"} & set(self._resolve(node)):
+        if node.attr in _SKIPS and any({"pytest", "unittest", "mark"} & set(name) for name in self._resolve(node)):
             self._current().skips += 1
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:
-        name = self._resolve(node) if isinstance(node.ctx, ast.Load) else []
-        if name[-1:] and name[-1] in _SKIPS and name[0] in _ROOTS:
+        names = self._resolve(node) if isinstance(node.ctx, ast.Load) else []
+        if any(name[-1] in _SKIPS and name[0] in _ROOTS for name in names):
             self._current().skips += 1
 
     def visit_Call(self, node: ast.Call) -> None:
         if self._stack:
             function = self._current()
-            name = self._resolve(node.func)
-            if name and (name[-1].startswith("assert") or name[-2:] in (["pytest", "raises"], ["pytest", "warns"])):
+            if any(
+                name[-1].startswith("assert") or name[-2:] in (["pytest", "raises"], ["pytest", "warns"])
+                for name in self._resolve(node.func)
+            ):
                 function.asserts += 1
             tolerances = [k for k in node.keywords if k.arg in _TOLERANCE_KEYWORDS]
             bare = ast.Call(node.func, node.args, [k for k in node.keywords if k not in tolerances])

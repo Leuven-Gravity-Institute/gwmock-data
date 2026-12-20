@@ -340,6 +340,23 @@ def test_a_skip_reached_through_a_star_import_or_rebound_name_is_an_item(
     assert _items(trees) == ["skip-added: tests/test_grid.py::test_grid"]
 
 
+@pytest.mark.parametrize(
+    "imports",
+    [
+        "from itertools import islice as skip\nfrom pytest import *\n",
+        "from pytest import skip\nfrom itertools import islice as skip\n",
+        "from pytest import skip\nskip = print\n",
+    ],
+    ids=["star-after-other", "other-after-pytest", "module-rebinding-after-pytest"],
+)
+def test_a_skip_is_found_whatever_order_its_name_is_bound_in(trees: tuple[Path, Path], imports: str) -> None:
+    """A name any binding in the module ties to a skip is a skip, whichever binding comes last."""
+    for root in trees:
+        _write(root, "tests/test_grid.py", TEST_FILE.replace("import pytest\n", "import pytest\n" + imports, 1))
+    _edit(trees, "tests/test_grid.py", "    assert n > 0\n", '    skip("later")\n    assert n > 0\n')
+    assert _items(trees) == ["skip-added: tests/test_grid.py::test_grid"]
+
+
 def test_a_name_only_assigned_over_an_imported_skip_is_not_a_skip(trees: tuple[Path, Path]) -> None:
     """Binding a name that an import bound to a skip, without reading it, is not a skip."""
     for root in trees:
