@@ -54,9 +54,10 @@ Items, by kind:
 ``dependency-removed: <group> <package>``
     A dependency group or optional extra lost a package, which can make the tests that need it skip.
 ``dependency-narrowed: <group> <package>``
-    A package of a dependency group or optional extra is installed in fewer environments: one of its
-    entries has an environment marker (``; python_version < '3.13'``) that the base branch's entries
-    for it lack, and none of its entries is unmarked. Removing a marker is not an item.
+    A package of a dependency group or optional extra may be installed in fewer environments: none of
+    its entries is unmarked, and the environment markers (``; python_version < '3.13'``) of its
+    entries on the base branch are not all kept. Removing a marker, or adding an entry, is not an item.
+    Markers are compared as written inside their quoted values, ignoring spacing and quotes outside them.
 
 The script reads its settings from the base branch's ``pyproject.toml``, so a pull request cannot
 change how it is judged:
@@ -126,6 +127,12 @@ _LIST_KEYS = ("src", "tests", "settings", "files", "dependencies")
 
 #: Names of pytest/unittest attributes that skip or expect failure.
 _SKIPS = frozenset({"skip", "skipif", "xfail", "importorskip", "skipIf", "skipUnless", "expectedFailure"})
+
+#: Modules whose skips and assertion helpers are followed through imports.
+_ROOTS = frozenset({"pytest", "unittest"})
+
+#: The names a star import of one of those modules is taken to bind.
+_STAR_NAMES = _SKIPS | {"raises", "warns", "mark"}
 
 #: Keyword arguments that set a tolerance.
 _TOLERANCE_KEYWORDS = frozenset({"atol", "rtol", "abs", "rel"})
@@ -257,7 +264,9 @@ def _imported_names(tree: ast.Module) -> dict[str, list[str]]:
     """The names a module's imports bind that stand for something else, as the dotted name they stand for.
 
     ``from pytest import skip as off`` binds ``off`` to ``pytest.skip``; ``import pytest as pt`` binds
-    ``pt`` to ``pytest``. An import anywhere in the module counts, wherever the name is used.
+    ``pt`` to ``pytest``; ``from pytest import *`` binds each of pytest's skip, ``raises``, ``warns``
+    and ``mark`` names to itself; ``off = pytest.skip`` binds ``off`` like an import. A binding
+    anywhere in the module counts, wherever the name is used.
     """
     names: dict[str, list[str]] = {}
     for node in ast.walk(tree):
@@ -265,7 +274,28 @@ def _imported_names(tree: ast.Module) -> dict[str, list[str]]:
             names.update({alias.asname: alias.name.split(".") for alias in node.names if alias.asname})
         elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
             for alias in node.names:
-                names[alias.asname or alias.name] = [*node.module.split("."), alias.name]
+                if alias.name == "*":
+                    if node.module in _ROOTS:
+                        names.update({name: [node.module, name] for name in _STAR_NAMES if name not in names})
+                else:
+                    names[alias.asname or alias.name] = [*node.module.split("."), alias.name]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            parts = _dotted(node.value)
+            value = [*names[parts[0]], *parts[1:]] if parts and parts[0] in names else parts
+            if value and value[0] in _ROOTS and value[-1] in _STAR_NAMES:
+                names[node.targets[0].id] = value
+    return names
+
+
+def _bound_names(function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """The names a function binds itself: its arguments and every name it assigns."""
+    arguments = function.args
+    names = {a.arg for a in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs)}
+    names |= {a.arg for a in (arguments.vararg, arguments.kwarg) if a is not None}
+    for node in ast.walk(function):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del):
+            names.add(node.id)
     return names
 
 
@@ -276,11 +306,19 @@ class _TestScan(ast.NodeVisitor):
         self.functions: dict[str, _Function] = {"<module>": _Function()}
         self._stack: list[str] = []
         self._imported = imported or {}
+        #: Per enclosing function, the names it binds itself, which shadow an imported name.
+        self._local: list[set[str]] = []
 
     def _resolve(self, node: ast.AST) -> list[str]:
-        """The dotted name of *node*, with an imported first name replaced by what it stands for."""
+        """The dotted name of *node*, with an imported first name replaced by what it stands for.
+
+        A name the enclosing function binds itself (an argument, an assignment, a loop variable)
+        is the function's own, not the import.
+        """
         parts = _dotted(node)
-        return [*self._imported[parts[0]], *parts[1:]] if parts and parts[0] in self._imported else parts
+        if not parts or parts[0] not in self._imported or any(parts[0] in local for local in self._local):
+            return parts
+        return [*self._imported[parts[0]], *parts[1:]]
 
     def _key(self) -> str:
         return ".".join(self._stack) or "<module>"
@@ -300,7 +338,12 @@ class _TestScan(ast.NodeVisitor):
                         values = call.args[_PARAMETRIZE_VALUES]
                     if isinstance(values, ast.List | ast.Tuple):
                         function.cases += len(values.elts)
+        local = isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        if local:
+            self._local.append(_bound_names(node))
         self.generic_visit(node)
+        if local:
+            self._local.pop()
         self._stack.pop()
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -323,8 +366,8 @@ class _TestScan(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:
-        name = self._resolve(node) if node.id in self._imported else []
-        if name[-1:] and name[-1] in _SKIPS and name[0] in {"pytest", "unittest"}:
+        name = self._resolve(node) if isinstance(node.ctx, ast.Load) else []
+        if name[-1:] and name[-1] in _SKIPS and name[0] in _ROOTS:
             self._current().skips += 1
 
     def visit_Call(self, node: ast.Call) -> None:
@@ -456,8 +499,9 @@ def _suppressions(comment: str) -> list[str]:
     found = []
     for match in _SUPPRESSION.finditer(comment):
         kind = re.sub(r"\s+", "", (match["kind"] or match["noqa"] or match[0]).lower())
-        if match["rules"] is not None:
-            found += [f"{kind}[{rule.strip().lower()}]" for rule in match["rules"].split(",") if rule.strip()]
+        rules = [rule.strip().lower() for rule in (match["rules"] or "").split(",") if rule.strip()]
+        if rules:
+            found += [f"{kind}[{rule}]" for rule in rules]
         elif match["codes"]:
             found += [f"{kind}:{code.lower()}" for code in re.split(r"[\s,]+", match["codes"])]
         else:
@@ -485,9 +529,13 @@ def _normalise(text: str) -> str:
 
 
 def _marker(requirement: str) -> str:
-    """The environment marker of a requirement, with spacing and quote style removed ("" for none)."""
+    """The environment marker of a requirement ("" for none), in a form that ignores spelling.
+
+    Spacing and quote style outside the quoted values are removed; a quoted value is kept as written.
+    """
     _, _, marker = requirement.partition(";")
-    return re.sub(r"\s+", "", marker).replace('"', "'")
+    parts = re.split(r"""('[^']*'|"[^"]*")""", marker)
+    return "".join(f"'{part[1:-1]}'" if index % 2 else re.sub(r"\s+", "", part) for index, part in enumerate(parts))
 
 
 def _package(requirement: object) -> str | None:
@@ -603,8 +651,9 @@ def _setting_items(base: Path, head: Path, config: dict) -> set[str]:
             for package, markers in markers_before.items():
                 if package not in markers_after:
                     items.add(f"dependency-removed: {group} {package}")
-                elif "" not in markers_after[package] and not markers_after[package] <= markers:
-                    # Installed in fewer environments: a marker it did not have, and no entry without one.
+                elif "" not in markers_after[package] and not markers_after[package] >= markers:
+                    # Installed in fewer environments: no entry without a marker, and a marker
+                    # of the base branch's entries that none of its entries keeps.
                     items.add(f"dependency-narrowed: {group} {package}")
     return items
 

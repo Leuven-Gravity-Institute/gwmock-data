@@ -321,6 +321,42 @@ def test_a_skip_imported_by_name_is_an_item(trees: tuple[Path, Path], imports: s
     assert _items(trees) == ["skip-added: tests/test_grid.py::test_grid"]
 
 
+@pytest.mark.parametrize(
+    ("imports", "call"),
+    [
+        ("from pytest import *\n", 'skip("not now")'),
+        ("from unittest import *\n", "skipIf(True, 'off')(lambda: None)"),
+        ("off = pytest.skip\n", 'off("not now")'),
+    ],
+    ids=["pytest-star", "unittest-star", "rebound-alias"],
+)
+def test_a_skip_reached_through_a_star_import_or_rebound_name_is_an_item(
+    trees: tuple[Path, Path], imports: str, call: str
+) -> None:
+    """A skip is found through a star import of pytest or unittest, or a module-level name bound to it."""
+    for root in trees:
+        _write(root, "tests/test_grid.py", TEST_FILE.replace("import pytest\n", "import pytest\n" + imports, 1))
+    _edit(trees, "tests/test_grid.py", "    assert n > 0\n", f"    {call}\n    assert n > 0\n")
+    assert _items(trees) == ["skip-added: tests/test_grid.py::test_grid"]
+
+
+def test_a_name_bound_over_an_imported_skip_is_not_a_skip(trees: tuple[Path, Path]) -> None:
+    """Assigning to a name that an import bound to a skip is not itself a skip."""
+    for root in trees:
+        _write(
+            root,
+            "tests/test_grid.py",
+            TEST_FILE.replace("import pytest\n", "import pytest\nfrom pytest import skip\n", 1),
+        )
+    _edit(
+        trees,
+        "tests/test_grid.py",
+        "    assert n > 0\n",
+        "    for skip in range(n):\n        assert skip >= 0\n    assert n > 0\n",
+    )
+    assert _items(trees) == []
+
+
 def test_a_call_named_like_a_skip_from_another_module_is_not_an_item(trees: tuple[Path, Path]) -> None:
     """A name that is not pytest's or unittest's skip is not a skip, whatever it is called."""
     _edit(trees, "tests/test_grid.py", "import pytest\n", "import pytest\nfrom itertools import islice as skip\n")
@@ -506,6 +542,12 @@ def test_a_type_ignore_code_added_or_widened_is_an_item(trees: tuple[Path, Path]
         assert _items(trees) == items, comment
 
 
+def test_a_type_ignore_with_empty_brackets_is_an_item(trees: tuple[Path, Path]) -> None:
+    """``# type: ignore[]`` names no code, so it counts as a blanket ``type: ignore``."""
+    _write(trees[1], "src/pkg/__init__.py", "VALUE = 1  # noqa: E501\nOTHER = 2  # type: ignore[]\n")
+    assert _items(trees) == ["suppression-added: src/pkg/__init__.py"]
+
+
 def test_a_code_removed_from_a_suppression_comment_is_not_an_item(trees: tuple[Path, Path]) -> None:
     """Removing one of a comment's codes, or respelling them, is not an item."""
     _write(trees[0], "src/pkg/__init__.py", "VALUE = 1  # noqa: E501, F401\n")
@@ -654,6 +696,37 @@ def test_a_narrowed_test_dependency_is_an_item(trees: tuple[Path, Path], old: st
     """A test dependency kept but given an environment marker it did not have is an item."""
     _edit(trees, "pyproject.toml", old, new)
     assert _items(trees) == [f"dependency-narrowed: {item}"]
+
+
+def _dev_group(root: Path, *entries: str) -> None:
+    """Make the ``dev`` dependency group of *root* hold exactly *entries*."""
+    group = ", ".join(f'"{entry}"' for entry in entries)
+    _write(
+        root,
+        "pyproject.toml",
+        PYPROJECT.replace('dev = ["pytest>=9", "h5py>=3.16; python_version < \'3.15\'"]', f"dev = [{group}]"),
+    )
+
+
+def test_a_space_inside_a_marker_value_is_a_change(trees: tuple[Path, Path]) -> None:
+    """Whitespace inside a quoted marker value is part of the value."""
+    _dev_group(trees[0], "h5py>=3.16; sys_platform == 'win32'")
+    _dev_group(trees[1], "h5py>=3.16; sys_platform == 'win 32'")
+    assert _items(trees) == ["dependency-narrowed: dev h5py"]
+
+
+def test_one_of_two_marked_entries_dropped_is_an_item(trees: tuple[Path, Path]) -> None:
+    """A package that loses one of its marked entries is installed in fewer environments; one that gains one is not."""
+    _dev_group(trees[0], "h5py>=3.16; python_version < '3.15'", "h5py>=3.16; sys_platform == 'win32'")
+    _dev_group(trees[1], "h5py>=3.16; python_version < '3.15'")
+    assert _items(trees) == ["dependency-narrowed: dev h5py"]
+    _dev_group(
+        trees[1],
+        "h5py>=3.16; python_version < '3.15'",
+        "h5py>=3.16; sys_platform == 'win32'",
+        "h5py>=3.16; os_name == 'nt'",
+    )
+    assert _items(trees) == []
 
 
 @pytest.mark.parametrize(
