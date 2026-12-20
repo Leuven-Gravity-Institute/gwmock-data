@@ -306,34 +306,50 @@ def _not_looser(base: object, head: object) -> bool:
     return repr(head) == repr(base)
 
 
+def _settle(base: list[object], head: list[object]) -> tuple[bool, list[object], list[object]]:
+    """Compare the tolerances of one group: whether one was loosened, and the values left unpaired.
+
+    A value kept exactly is unchanged. Of the rest, as many on each side are paired in source
+    order; otherwise, since any base value could be the one a head value replaced, each head value
+    must be no looser than every base value, and the surplus base values count as removed. A side
+    left empty leaves the other side's values unpaired.
+    """
+    head = list(head)
+    rest = []
+    for value in base:
+        same = next((i for i, h in enumerate(head) if repr(h) == repr(value)), None)
+        if same is None:
+            rest.append(value)
+        else:
+            del head[same]
+    if not rest or not head:
+        return False, rest, head
+    if len(rest) == len(head):
+        return not all(_not_looser(b, h) for b, h in zip(rest, head, strict=True)), [], []
+    loosened = not all(_not_looser(b, h) for h in head for b in rest)
+    return loosened, rest[len(head) :], []
+
+
 def _loosened(base: list[tuple[str, object]], head: list[tuple[str, object]], *, removed: bool) -> bool:
     """Whether the tolerances *head* of one name are looser than *base*.
 
-    Each tolerance is compared with the one passed to the same call on the base side. What is left
-    unpaired is a call that changed or went away:
-
-    * a base tolerance with no head tolerance left over went with a removed call, which is allowed
-      only when *removed* (assertions were removed, and are reported as such);
-    * as many left over on each side are calls edited in place, paired in source order;
-    * otherwise a head tolerance could stand for any base one, so it must be no looser than any.
+    The tolerances passed to the same call (the call without its tolerance arguments) are
+    compared first. What a call has on one side only is a call edited, added or removed; those
+    values are then compared across calls the same way. A base value left over went with a
+    removed call, which is allowed only when *removed* (assertions were removed, and are reported
+    as such); a head value left over belongs to an added call.
     """
-    pending = list(head)
-    unpaired_base = []
-    for where, value in base:
-        match = next((i for i, (w, _) in enumerate(pending) if w == where), None)
-        if match is None:
-            unpaired_base.append(value)
-            continue
-        if not _not_looser(value, pending.pop(match)[1]):
+    calls = dict.fromkeys(where for where, _ in (*base, *head))
+    unpaired_base: list[object] = []
+    unpaired_head: list[object] = []
+    for call in calls:
+        loosened, left_base, left_head = _settle([v for w, v in base if w == call], [v for w, v in head if w == call])
+        if loosened:
             return True
-    unpaired_head = [value for _, value in pending]
-    if not unpaired_head:
-        return bool(unpaired_base) and not removed
-    if not unpaired_base:
-        return False  # tolerances in added calls
-    if len(unpaired_head) == len(unpaired_base):
-        return not all(_not_looser(b, h) for b, h in zip(unpaired_base, unpaired_head, strict=True))
-    return not all(_not_looser(b, h) for h in unpaired_head for b in unpaired_base)
+        unpaired_base += left_base
+        unpaired_head += left_head
+    loosened, left_base, _ = _settle(unpaired_base, unpaired_head)
+    return loosened or (bool(left_base) and not removed)
 
 
 def suppression_count(path: Path) -> int:

@@ -223,6 +223,35 @@ def test_a_tightened_number_beside_an_unchanged_expression_is_not_an_item(trees:
     assert _two_calls(trees, base, head) == []
 
 
+@pytest.mark.parametrize(
+    ("head", "items"),
+    [
+        ("    assert np.allclose(x, y, atol=1e-6)\n", ["tolerance-loosened: tests/test_two.py::test_two atol"]),
+        ("    assert np.allclose(x, y, atol=1e-3)\n", []),
+        ("    assert np.allclose(x, y, atol=1e-9)\n", []),
+    ],
+    ids=["raised-survivor", "kept-looser", "kept-tighter"],
+)
+def test_identical_calls_losing_one_compare_the_survivor_with_the_tightest(
+    trees: tuple[Path, Path], head: str, items: list[str]
+) -> None:
+    """A surviving identical call keeps a value it had, or goes no higher than the tightest."""
+    base = "    assert np.allclose(x, y, atol=1e-3)\n    assert np.allclose(x, y, atol=1e-9)\n"
+    assert _two_calls(trees, base, head) == ["assert-removed: tests/test_two.py::test_two", *items]
+
+
+def test_an_added_assertion_beside_an_edited_one_is_not_an_item(trees: tuple[Path, Path]) -> None:
+    """Editing a call's arguments while adding an assertion with a looser tolerance is not an item."""
+    base = "    assert np.allclose(x, 1, atol=1e-3)\n    assert np.allclose(y, 2, atol=1e-9)\n"
+    head = (
+        "    assert np.allclose(x, 1, atol=1e-3)\n    assert np.allclose(y + 0, 2, atol=1e-9)\n"
+        "    assert np.allclose(x, 3, atol=1e-2)\n"
+    )
+    assert _two_calls(trees, base, head) == []
+    head = head.replace("y + 0, 2, atol=1e-9", "y + 0, 2, atol=1e-6")
+    assert _two_calls(trees, base, head) == ["tolerance-loosened: tests/test_two.py::test_two atol"]
+
+
 def test_a_removed_assertion_in_a_helper_is_an_item(trees: tuple[Path, Path]) -> None:
     """A removed assertion in a helper is an item."""
     _edit(trees, "tests/test_grid.py", "    assert np.allclose(a, b, rtol=0.0, atol=1e-12)\n", "    pass\n")
