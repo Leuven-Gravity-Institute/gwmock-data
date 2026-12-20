@@ -158,8 +158,27 @@ def test_a_replaced_or_added_assertion_is_not_an_item(trees: tuple[Path, Path]) 
         ("int(n), atol=0.0)", "n, atol=0.0)", "test_grid"),
         ("assert self is not None", "self.assertTrue(True)", "TestSplit.test_split"),
         ("assert self is not None", "self.assertEqual(1, 1)", "TestSplit.test_split"),
+        ("int(n), atol=0.0)", "actual=n, desired=n, atol=0.0)", "test_grid"),
+        ("assert self is not None", "self.assertEqual(first=1, second=1)", "TestSplit.test_split"),
+        ("assert self is not None", "self.assertTrue(expr=True)", "TestSplit.test_split"),
+        ("assert self is not None", "self.assertIs(None, None)", "TestSplit.test_split"),
+        ("assert self is not None", "self.assertIs(self, self)", "TestSplit.test_split"),
     ],
-    ids=["true", "tuple", "or-true", "not-none", "same-sides", "same-arguments", "true-helper", "equal-constants"],
+    ids=[
+        "true",
+        "tuple",
+        "or-true",
+        "not-none",
+        "same-sides",
+        "same-arguments",
+        "true-helper",
+        "equal-constants",
+        "keyword-arguments",
+        "keyword-constants",
+        "keyword-truth",
+        "same-singleton",
+        "same-object",
+    ],
 )
 def test_an_assertion_replaced_by_one_that_cannot_fail_is_an_item(
     trees: tuple[Path, Path], old: str, new: str, where: str
@@ -177,8 +196,10 @@ def test_an_assertion_replaced_by_one_that_cannot_fail_is_an_item(
         "    assert int(n) == int(n)\n",
         "    assert n == 1 or n != 1 and n > 0\n",
         "    assert ()\n",
+        "    assert n[0] == n[0]\n",
+        "    assert n.real == n.real\n",
     ],
-    ids=["parenthesised", "or-of-conditions", "same-calls", "mixed", "empty-tuple"],
+    ids=["parenthesised", "or-of-conditions", "same-calls", "mixed", "empty-tuple", "same-subscript", "same-attribute"],
 )
 def test_an_assertion_that_can_fail_still_counts(trees: tuple[Path, Path], new: str) -> None:
     """Parentheses, calls compared with themselves and conditions that can be false still count."""
@@ -187,7 +208,18 @@ def test_an_assertion_that_can_fail_still_counts(trees: tuple[Path, Path], new: 
 
 
 @pytest.mark.parametrize(
-    "call", ["mock.assert_called_once_with(1)", "mock.assert_called_with(n, n)", "self.assertFalse(True)"]
+    "call",
+    [
+        "mock.assert_called_once_with(1)",
+        "mock.assert_called_with(n, n)",
+        "self.assertFalse(True)",
+        "mock.assertEqual(n, n)",
+        "assert_allclose(n, n)",
+        "self.assertIs([], [])",
+        "self.assertIs(1, 1.0)",
+        "self.assertIs(0, False)",
+        "self.assertEqual(**n)",
+    ],
 )
 def test_an_assert_helper_that_can_fail_still_counts(trees: tuple[Path, Path], call: str) -> None:
     """A mock's call check compares with the calls made, not its arguments, so removing one is an item."""
@@ -768,6 +800,20 @@ def test_a_changed_checker_is_an_item(trees: tuple[Path, Path], text: str | None
     else:
         _write(head, "scripts/spec_check.py", text)
     assert _items(trees) == items
+
+
+@pytest.mark.parametrize("module", ["helper", "pkg.helper"])
+def test_a_changed_module_a_checker_imports_is_an_item(trees: tuple[Path, Path], module: str) -> None:
+    """A module beside a check script that it imports is part of it, followed in turn."""
+    path = "scripts/" + module.replace(".", "/") + ".py"
+    for root in trees:
+        _write(root, "scripts/base_tests.py", f"from {module} import check\nimport sys\n")
+        _write(root, "scripts/inner.py", CHECKER)
+        _write(root, path, CHECKER.replace('"""A checker."""', "import inner"))
+        _write(root, "scripts/unrelated.py", CHECKER)
+    for name in (path, "scripts/inner.py", "scripts/unrelated.py"):
+        _write(trees[1], name, CHECKER.replace("value > 0", "value >= 0"))
+    assert _items(trees) == sorted([f"checker-changed: {path}", "checker-changed: scripts/inner.py"])
 
 
 def test_a_checker_added_for_the_first_time_is_not_an_item(trees: tuple[Path, Path]) -> None:

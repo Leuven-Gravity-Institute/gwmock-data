@@ -138,9 +138,9 @@ submitting a pull request—this guide will help you get started.
     added to one), a lowered entry of the coverage baseline, a changed checker setting
     (`[tool.pytest]`, `[tool.coverage]`, `[tool.ruff]`, ... in `pyproject.toml`, the pre-commit
     configuration, the workflows; version pins excepted), a changed check script
-    (`scripts/spec_check.py`, `scripts/base_tests.py`, `scripts/coverage_ratchet.py`; comments and
-    formatting excepted), or a package removed from a dependency group or given a narrower
-    environment marker. The check fails if any of these is not declared
+    (`scripts/spec_check.py`, `scripts/base_tests.py`, `scripts/coverage_ratchet.py`, and the
+    modules beside them that they import; comments and formatting excepted), or a package removed
+    from a dependency group or given a narrower environment marker. The check fails if any of these is not declared
     in the record, if the record declares something the pull request does not do, if the pull
     request also changes code, or if it edits or removes an entry already on `main`. An entry names
     the item exactly as the check prints it:

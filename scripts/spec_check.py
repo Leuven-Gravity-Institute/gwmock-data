@@ -24,12 +24,14 @@ Items, by kind:
     followed through the file's imports, so ``from pytest import raises`` counts too. An assertion
     that holds whatever the code does is not counted, so replacing one with it is an item:
     ``assert True`` or another true constant, a non-empty tuple (``assert (x, "message")``),
-    ``not`` of a false constant, ``or`` with such an operand, two identical sides without calls
-    (``assert x is x``; ``x == x`` too, which a test of NaN would also be), a truth helper given
-    such a value (``assertTrue(True)``), and an equality helper (``assertEqual``,
-    ``assert_allclose``, ``assert_frame_equal``, ...) given two equal constants or the same
-    argument twice without calls (``assert_allclose(a, a)``). Other ``assert*`` calls, such as a
-    mock's ``assert_called_with(1)``, always count.
+    ``not`` of a false constant, ``or`` with such an operand, the same name or constant on both
+    sides (``assert x is x``; ``x == x`` too, which a test of NaN would also be; an attribute or
+    subscript read twice still counts), a truth helper given such a value (``assertTrue(True)``),
+    and an equality helper (``assertEqual``, ``assert_allclose``, ``assert_frame_equal``, ...)
+    given equal constants or the same name twice (``assert_allclose(a, a)``), positionally or by
+    keyword. Helpers are judged only as unittest's (called on ``self``) or numpy's or pandas' (as
+    imported); ``assertIs`` only by identity. Other ``assert*`` calls, such as a mock's
+    ``assert_called_with(1)``, always count.
 ``cases-removed: <file>::<test>``
     A ``pytest.mark.parametrize`` list of a test (positional or ``argvalues=``) has fewer cases.
 ``skip-added: <file>::<function>``
@@ -57,8 +59,8 @@ Items, by kind:
     An entry of the coverage baseline named by ``[tool.coverage-ratchet]`` (see
     ``scripts/coverage_ratchet.py``) was lowered, or removed while its source file remains.
 ``checker-changed: <file>``
-    A check script named by ``checkers`` (this script, the coverage ratchet, ...) changed or was
-    removed. Python files are compared by syntax tree, so comments and formatting do not count; a
+    A check script named by ``checkers`` (this script, the coverage ratchet, ...), or a module
+    beside it that it imports (followed in turn), changed or was removed. Python files are compared by syntax tree, so comments and formatting do not count; a
     script the base branch does not have yet can be added. A pull request is always judged by the
     base branch's copy of this script, so the item is what keeps a change to it from altering the
     checks of later pull requests unannounced.
@@ -354,8 +356,13 @@ def _without_calls(node: ast.AST) -> bool:
 
 
 def _same(a: ast.AST, b: ast.AST) -> bool:
-    """Whether two expressions are written alike and call nothing, so they evaluate alike."""
-    return _without_calls(a) and ast.dump(a) == ast.dump(b)
+    """Whether two expressions are the same name or constant, so they evaluate to the same object.
+
+    An attribute or subscript read twice may give two different values (a property, a custom
+    ``__getitem__``), so it is never the same.
+    """
+    plain = all(isinstance(n, ast.Name | ast.Constant | ast.expr_context) for n in ast.walk(a))
+    return plain and ast.dump(a) == ast.dump(b)
 
 
 def _always(node: ast.AST, *, true: bool) -> bool:
@@ -378,10 +385,11 @@ def _always(node: ast.AST, *, true: bool) -> bool:
     return value is not _NO_VALUE and bool(value) == true
 
 
-#: ``assert*`` helpers that check one value's truth, with the truth they require.
+#: unittest's helpers (called on ``self``) and numpy's and pandas' helpers that check one value's
+#: truth, with the truth they require.
 _TRUTH_ASSERTS = {"assertTrue": True, "assert_": True, "assertFalse": False}
 
-#: ``assert*`` helpers that compare their first two arguments for (near) equality or order.
+#: The same for helpers that compare their first two arguments for (near) equality or order.
 _EQUALITY_ASSERTS = frozenset(
     {
         "assertEqual",
@@ -410,22 +418,42 @@ _EQUALITY_ASSERTS = frozenset(
     }
 )
 
+#: The names these helpers give their first and second argument.
+_FIRST_ARGUMENT = ("expr", "expr1", "first", "actual", "x", "a", "seq1", "list1", "tuple1", "set1", "d1", "left", "val")
+_SECOND_ARGUMENT = ("expr2", "second", "desired", "y", "b", "seq2", "list2", "tuple2", "set2", "d2", "right")
 
-def _vacuous_call(name: str, node: ast.Call) -> bool:
-    """Whether a truth or equality ``assert*`` helper cannot fail.
 
-    Only the helpers named above are judged, since others (a mock's ``assert_called_with(1)``)
+def _argument(node: ast.Call, position: int, names: tuple[str, ...]) -> ast.expr | None:
+    """The argument at *position*, given positionally or by one of *names*."""
+    if position < len(node.args):
+        return node.args[position]
+    return next((keyword.value for keyword in node.keywords if keyword.arg in names), None)
+
+
+def _vacuous_call(name: list[str], node: ast.Call) -> bool:
+    """Whether a truth or equality helper called as *name* cannot fail.
+
+    Only those helpers are judged, and only as unittest's (``self.assertEqual``) or numpy's or
+    pandas' (as imported): other ``assert*`` calls, such as a mock's ``assert_called_with(1)``,
     compare their arguments with something else.
     """
-    args = node.args
-    if any(isinstance(arg, ast.Starred) for arg in args):
+    helper = name[-1]
+    if name[:-1] != ["self"] and name[0] not in ("numpy", "pandas"):
         return False
-    if name in _TRUTH_ASSERTS:
-        return bool(args) and _always(args[0], true=_TRUTH_ASSERTS[name])
-    if name in _EQUALITY_ASSERTS and len(args) > 1:
-        first, second = _literal(args[0]), _literal(args[1])
-        return (first is not _NO_VALUE and second is not _NO_VALUE and first == second) or _same(args[0], args[1])
-    return False
+    if any(isinstance(arg, ast.Starred) for arg in node.args) or any(k.arg is None for k in node.keywords):
+        return False
+    first = _argument(node, 0, _FIRST_ARGUMENT)
+    if helper in _TRUTH_ASSERTS:
+        return first is not None and _always(first, true=_TRUTH_ASSERTS[helper])
+    second = _argument(node, 1, _SECOND_ARGUMENT)
+    if helper not in _EQUALITY_ASSERTS or first is None or second is None:
+        return False
+    values = _literal(first), _literal(second)
+    if helper == "assertIs":
+        equal = values[0] is values[1] and type(values[0]) in (type(None), bool)
+    else:
+        equal = _NO_VALUE not in values and values[0] == values[1]
+    return equal or _same(first, second)
 
 
 class _TestScan(ast.NodeVisitor):
@@ -501,7 +529,7 @@ class _TestScan(ast.NodeVisitor):
             names = self._resolve(node.func)
             if any(name[-2:] in (["pytest", "raises"], ["pytest", "warns"]) for name in names) or (
                 any(name[-1].startswith("assert") for name in names)
-                and not any(_vacuous_call(name[-1], node) for name in names)
+                and not any(_vacuous_call(name, node) for name in names)
             ):
                 function.asserts += 1
             tolerances = [k for k in node.keywords if k.arg in _TOLERANCE_KEYWORDS]
@@ -804,14 +832,44 @@ def _differs(base_path: Path, head_path: Path, label: str) -> bool:
     return base_path.read_bytes() != head_path.read_bytes()
 
 
+def _local_imports(path: Path, top: Path) -> set[Path]:
+    """The modules under *top* that *path* imports.
+
+    *top* is the directory of the check script being followed: a script run as
+    ``python scripts/check.py`` finds the modules there first on its import path.
+    """
+    try:
+        tree = ast.parse(path.read_bytes())
+    except (OSError, SyntaxError, ValueError):
+        return set()
+    stems = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            stems += [top.joinpath(*alias.name.split(".")) for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            package = path.parents[node.level - 1] if node.level else top
+            module = package.joinpath(*(node.module or "").split(".")) if node.module else package
+            stems += [module, *(module / alias.name for alias in node.names)]
+    candidates = {p for stem in stems for p in (stem.with_suffix(".py"), stem / "__init__.py")}
+    return {p for p in candidates if p.is_file() and p.is_relative_to(top)}
+
+
 def _checker_items(base: Path, head: Path, patterns: list[str]) -> set[str]:
-    """Check scripts of the base branch whose code changed or that are gone."""
-    items = set()
+    """Check scripts of the base branch, and the modules beside them they import, that changed or are gone."""
+    seen: set[Path] = set()
     for pattern in patterns:
-        for base_path in sorted(base.glob(pattern)):
-            label = base_path.relative_to(base).as_posix()
-            if _differs(base_path, head / label, label):
-                items.add(f"checker-changed: {label}")
+        for checker in base.glob(pattern):
+            pending = [checker]
+            while pending:
+                path = pending.pop()
+                if path not in seen and path.suffix == ".py":
+                    pending.extend(_local_imports(path, checker.parent))
+                seen.add(path)
+    items = set()
+    for base_path in seen:
+        label = base_path.relative_to(base).as_posix()
+        if base_path.is_file() and _differs(base_path, head / label, label):
+            items.add(f"checker-changed: {label}")
     return items
 
 
@@ -936,15 +994,18 @@ def judge(items: list[str], changed_code: list[str], base_record: list[dict], he
 def refuse_outside_links(root: Path, config: dict) -> None:
     """Raise :class:`UsageError` if a path the check reads under *root* is a link to outside it.
 
-    The paths read are the source and test directories, ``pyproject.toml``, the record and the
-    watched files; anything else in the checkout (a virtual environment, say) is not looked at.
+    The paths read are the source and test directories, ``pyproject.toml``, the record, the
+    watched files and the check scripts with the modules beside them; anything else in the checkout (a virtual environment, say) is not looked at.
     """
     top = root.resolve()
     paths = [root / "pyproject.toml", root / config["record"]]
     if config["coverage-baseline"]:
         paths.append(root / config["coverage-baseline"])
-    for pattern in (*config["files"], *config["checkers"]):
+    for pattern in config["files"]:
         paths += sorted(root.glob(pattern))
+    for pattern in config["checkers"]:
+        for checker in sorted(root.glob(pattern)):
+            paths += [checker, *sorted(checker.parent.rglob("*.py"))]
     for name in (*config["src"], *config["tests"]):
         directory = root / name
         paths.append(directory)
