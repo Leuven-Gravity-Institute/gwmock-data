@@ -1,0 +1,54 @@
+{
+    "src/gwmock_data/__init__.py": {
+        "branches": 100.0,
+        "lines": 100.0
+    },
+    "src/gwmock_data/_optional.py": {
+        "branches": 100.0,
+        "lines": 100.0
+    },
+    "src/gwmock_data/hdf5/__init__.py": {
+        "branches": 100.0,
+        "lines": 100.0
+    },
+    "src/gwmock_data/hdf5/_writer.py": {
+        "branches": 97.82,
+        "lines": 99.42
+    },
+    "src/gwmock_data/injection.py": {
+        "branches": 100.0,
+        "lines": 100.0
+    },
+    "src/gwmock_data/io/__init__.py": {
+        "branches": 100.0,
+        "lines": 100.0
+    },
+    "src/gwmock_data/io/hdf5.py": {
+        "branches": 100.0,
+        "lines": 100.0
+    },
+    "src/gwmock_data/multichannel.py": {
+        "branches": 100.0,
+        "lines": 100.0
+    },
+    "src/gwmock_data/multichannel_series.py": {
+        "branches": 100.0,
+        "lines": 100.0
+    },
+    "src/gwmock_data/resampling.py": {
+        "branches": 100.0,
+        "lines": 100.0
+    },
+    "src/gwmock_data/sampling_grid.py": {
+        "branches": 100.0,
+        "lines": 100.0
+    },
+    "src/gwmock_data/timeseries.py": {
+        "branches": 100.0,
+        "lines": 98.78
+    },
+    "src/gwmock_data/version.py": {
+        "branches": 100.0,
+        "lines": 66.66
+    }
+}

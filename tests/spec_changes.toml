@@ -1,10 +1,15 @@
 # Spec-change record.
 #
 # A pull request that weakens the checks (removes a test or an assertion, adds a skip, loosens a
-# tolerance, adds a suppression comment, relaxes a checker setting or drops a test dependency)
+# tolerance, adds a suppression comment, relaxes a checker setting, lowers the coverage baseline
+# or drops a test dependency)
 # changes no code, and adds one entry here per item that scripts/spec_check.py reports, with the
 # reason. Entries are only ever added. See "Run Tests" in CONTRIBUTING.md.
 #
 # [[change]]
 # item = "assert-removed: tests/test_sampling_grid.py::test_split_index_reconstructs_the_time"
 # reason = "The split now floors instead of rounding; test_split_index_floors pins the new rule."
+
+[[change]]
+item = "setting-changed: .github/workflows/base_tests.yml"
+reason = "Adds the coverage-ratchet job beside the base-tests job; the base-tests job is unchanged."

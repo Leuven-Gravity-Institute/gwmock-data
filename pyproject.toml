@@ -97,6 +97,13 @@ protected = ["tests"]
 plugins = ["pytest_cov", "pytest_mock"]
 sync-args = ["--group", "dev"]
 
+[tool.coverage-ratchet]
+# scripts/coverage_ratchet.py: each source file's line and branch coverage must equal its entry in
+# the baseline; lowering an entry is a weakening that scripts/spec_check.py reports. A new file
+# needs at least `floor` per cent of each.
+baseline = "tests/coverage_baseline.json"
+floor = 95.0
+
 [tool.spec-check]
 # scripts/spec_check.py: a pull request that weakens a check (removes a test or an assertion, adds a
 # skip, loosens a tolerance, relaxes a checker setting, ...) must declare it in the record and must

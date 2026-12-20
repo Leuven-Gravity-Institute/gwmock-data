@@ -36,7 +36,12 @@ Items, by kind:
     passed to the same call on the base branch. Lowering one is not an item, and one that
     disappears with a removed assertion is part of that ``assert-removed`` item.
 ``suppression-added: <file>``
-    A source file has more ``# type: ignore``, ``# pyright: ignore`` or ``# noqa`` comments.
+    A source file has more ``# type: ignore``, ``# pyright: ignore``, ``# noqa`` or
+    ``# pragma: no cover`` / ``no branch`` comments of any one kind (one removed does not pay for
+    another added).
+``coverage-lowered: <file>``
+    An entry of the coverage baseline named by ``[tool.coverage-ratchet]`` (see
+    ``scripts/coverage_ratchet.py``) was lowered, or removed while its source file remains.
 ``setting-changed: pyproject.toml [<table>]``
     A checker table present on the base branch (pytest, coverage, ruff, ...) changed or was removed.
 ``setting-changed: <file>``
@@ -81,6 +86,8 @@ import argparse
 import ast
 import difflib
 import io
+import json
+import math
 import os
 import re
 import sys
@@ -96,6 +103,7 @@ DEFAULT_CONFIG: dict[str, object] = {
     "settings": [
         "tool.pytest",
         "tool.coverage",
+        "tool.coverage-ratchet",
         "tool.ruff",
         "tool.pyright",
         "tool.mypy",
@@ -118,7 +126,7 @@ _TOLERANCE_KEYWORDS = frozenset({"atol", "rtol", "abs", "rel"})
 _TOLERANCE_NAME = re.compile(r"(?i)^(a|r)?tol(erance)?$|_(a|r)?tol(erance)?$")
 
 #: Suppression comments.
-_SUPPRESSION = re.compile(r"type:\s*ignore|pyright:\s*ignore|noqa", re.IGNORECASE)
+_SUPPRESSION = re.compile(r"type:\s*ignore|pyright:\s*ignore|noqa|pragma:\s*no\s*(?:cover|branch)", re.IGNORECASE)
 
 #: Version pins that tools update on their own; they do not change what a check does.
 _PINS = (
@@ -159,6 +167,7 @@ def load_config(pyproject: dict) -> dict:
         elif not isinstance(value, str):
             raise UsageError(f"[tool.spec-check] {key} must be a string")
         config[key] = value
+    config["coverage-baseline"] = coverage_baseline(pyproject)
     return config
 
 
@@ -395,13 +404,17 @@ def _loosened(
     return len(paired_base) < len(unpaired_base) and not removed
 
 
-def suppression_count(path: Path) -> int:
-    """The number of suppression comments in a Python file."""
+def suppression_count(path: Path) -> Counter[str]:
+    """The suppression comments in a Python file, counted per kind (``noqa``, ``type:ignore``, ...)."""
     tokens = tokenize.generate_tokens(io.StringIO(path.read_text(encoding="utf-8", errors="replace")).readline)
+    counts: Counter[str] = Counter()
     try:
-        return sum(1 for token in tokens if token.type == tokenize.COMMENT and _SUPPRESSION.search(token.string))
+        for token in tokens:
+            if token.type == tokenize.COMMENT:
+                counts.update(re.sub(r"\s+", "", match.lower()) for match in _SUPPRESSION.findall(token.string))
     except (tokenize.TokenError, SyntaxError):
-        return 0
+        return Counter()
+    return counts
 
 
 def _normalise(text: str) -> str:
@@ -492,7 +505,9 @@ def _suppression_items(base: Path, head: Path, directories: list[str]) -> set[st
     items = set()
     for label, head_path in _python_files(head, directories).items():
         base_path = base / label
-        if suppression_count(head_path) > (suppression_count(base_path) if base_path.is_file() else 0):
+        before = suppression_count(base_path) if base_path.is_file() else Counter()
+        # Per kind: a removed noqa does not pay for an added pragma: no cover.
+        if any(count > before[kind] for kind, count in suppression_count(head_path).items()):
             items.add(f"suppression-added: {label}")
     return items
 
@@ -521,11 +536,60 @@ def _setting_items(base: Path, head: Path, config: dict) -> set[str]:
     return items
 
 
+def coverage_baseline(pyproject: dict) -> str | None:
+    """The coverage baseline the base branch's ``[tool.coverage-ratchet]`` names, if any."""
+    path = _lookup(pyproject, "tool.coverage-ratchet.baseline")
+    return path if isinstance(path, str) and path else None
+
+
+def _read_baseline(path: Path) -> dict[str, dict]:
+    if not path.is_file():
+        return {}
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise UsageError(f"{path.name} is not valid JSON: {exc.msg} (line {exc.lineno})") from exc
+    if not isinstance(document, dict) or not all(isinstance(entry, dict) for entry in document.values()):
+        raise UsageError(f"{path.name} must map each source file to its coverage")
+    return document
+
+
+def _coverage_items(base: Path, head: Path, baseline: str | None) -> set[str]:
+    if baseline is None:
+        return set()
+    before, after = _read_baseline(base / baseline), _read_baseline(head / baseline)
+    items = set()
+    for name, entry in before.items():
+        now = after.get(name)
+        if now is None:
+            if (head / name).exists():
+                items.add(f"coverage-lowered: {name}")
+        elif any(_lowered(value, now.get(kind)) for kind, value in entry.items()):
+            items.add(f"coverage-lowered: {name}")
+    return items
+
+
+def _lowered(before: object, after: object) -> bool:
+    """Whether a baseline value fell, compared in hundredths of a per cent as the ratchet compares it.
+
+    Anything that is not a finite number on the code-under-test side counts as lowered unless it is
+    unchanged.
+    """
+    numbers = all(
+        isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+        for value in (before, after)
+    )
+    if not numbers:
+        return repr(after) != repr(before)
+    return round(float(after) * 100) < round(float(before) * 100)  # type: ignore[arg-type]
+
+
 def find_items(base: Path, head: Path, config: dict) -> list[str]:
     """Every way the code under test weakens the checks of the base branch, as sorted item strings."""
     items = _test_items(base, head, config["tests"])
     items |= _suppression_items(base, head, config["src"])
     items |= _setting_items(base, head, config)
+    items |= _coverage_items(base, head, config["coverage-baseline"])
     return sorted(items)
 
 
@@ -597,6 +661,8 @@ def refuse_outside_links(root: Path, config: dict) -> None:
     """
     top = root.resolve()
     paths = [root / "pyproject.toml", root / config["record"]]
+    if config["coverage-baseline"]:
+        paths.append(root / config["coverage-baseline"])
     for pattern in config["files"]:
         paths += sorted(root.glob(pattern))
     for name in (*config["src"], *config["tests"]):
