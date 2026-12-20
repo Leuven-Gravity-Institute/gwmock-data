@@ -30,7 +30,8 @@ Items, by kind:
 ``tolerance-loosened: <file>::<function> <name>``
     A tolerance in a test function was raised, removed (falling back to the default) or changed to
     something that is not a number: an ``atol``, ``rtol``, ``abs`` or ``rel`` argument, or a name
-    such as ``ATOL`` or ``POSITION_TOLERANCE`` assigned a number. Lowering one is not an item.
+    such as ``ATOL`` or ``POSITION_TOLERANCE`` assigned a number. Lowering one is not an item, and
+    one that disappears with a removed assertion is part of that ``assert-removed`` item.
 ``suppression-added: <file>``
     A source file has more ``# type: ignore``, ``# pyright: ignore`` or ``# noqa`` comments.
 ``setting-changed: pyproject.toml [<table>]``
@@ -338,7 +339,11 @@ def _compare_function(where: str, before: _Function, after: _Function | None) ->
     if after.skips > before.skips:
         items.add(f"skip-added: {where}")
     for key, values in before.tolerances.items():
-        if _loosened(values, after.tolerances.get(key, [])):
+        remaining = after.tolerances.get(key, [])
+        # A tolerance that went with a removed assertion is part of that item.
+        if len(remaining) < len(values) and after.asserts < before.asserts:
+            continue
+        if _loosened(values, remaining):
             items.add(f"tolerance-loosened: {where} {key}")
     return items
 

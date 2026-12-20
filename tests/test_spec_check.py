@@ -145,6 +145,22 @@ def test_a_replaced_or_added_assertion_is_not_an_item(trees: tuple[Path, Path]) 
     assert _items(trees) == []
 
 
+def test_a_tolerance_removed_with_its_assertion_is_part_of_that_item(trees: tuple[Path, Path]) -> None:
+    """Removing an assertion that carried a tolerance gives one item, not one per tolerance."""
+    _edit(trees, "tests/test_grid.py", "    np.testing.assert_allclose(n, n, atol=0.0)\n", "")
+    assert _items(trees) == ["assert-removed: tests/test_grid.py::test_grid"]
+
+
+def test_a_tolerance_loosened_beside_a_removed_assertion_is_still_an_item(trees: tuple[Path, Path]) -> None:
+    """A raised tolerance is reported even when the same function also lost an assertion."""
+    _edit(trees, "tests/test_grid.py", "    assert n > 0\n", "")
+    _edit(trees, "tests/test_grid.py", "atol=0.0)", "atol=1e-3)")
+    assert _items(trees) == [
+        "assert-removed: tests/test_grid.py::test_grid",
+        "tolerance-loosened: tests/test_grid.py::test_grid atol",
+    ]
+
+
 def test_a_removed_assertion_in_a_helper_is_an_item(trees: tuple[Path, Path]) -> None:
     """A removed assertion in a helper is an item."""
     _edit(trees, "tests/test_grid.py", "    assert np.allclose(a, b, rtol=0.0, atol=1e-12)\n", "    pass\n")
