@@ -147,6 +147,52 @@ def test_a_replaced_or_added_assertion_is_not_an_item(trees: tuple[Path, Path]) 
     assert _items(trees) == []
 
 
+@pytest.mark.parametrize(
+    ("old", "new", "where"),
+    [
+        ("    assert n > 0\n", "    assert True\n", "test_grid"),
+        ("    assert n > 0\n", '    assert (n > 0, "n must be positive")\n', "test_grid"),
+        ("    assert n > 0\n", "    assert n > 0 or True\n", "test_grid"),
+        ("    assert n > 0\n", "    assert not None\n", "test_grid"),
+        ("    assert n > 0\n", "    assert n is n\n", "test_grid"),
+        ("int(n), atol=0.0)", "n, atol=0.0)", "test_grid"),
+        ("assert self is not None", "self.assertTrue(True)", "TestSplit.test_split"),
+    ],
+    ids=["true", "tuple", "or-true", "not-none", "same-sides", "same-arguments", "literal-arguments"],
+)
+def test_an_assertion_replaced_by_one_that_cannot_fail_is_an_item(
+    trees: tuple[Path, Path], old: str, new: str, where: str
+) -> None:
+    """An assertion that holds whatever the code does is not counted, so swapping one in is an item."""
+    _edit(trees, "tests/test_grid.py", old, new)
+    assert _items(trees) == [f"assert-removed: tests/test_grid.py::{where}"]
+
+
+@pytest.mark.parametrize(
+    "new",
+    [
+        "    assert (n > 0)\n",
+        "    assert n > 0 or n < 0\n",
+        "    assert int(n) == int(n)\n",
+        "    assert n == 1 or n != 1 and n > 0\n",
+        "    assert ()\n",
+    ],
+    ids=["parenthesised", "or-of-conditions", "same-calls", "mixed", "empty-tuple"],
+)
+def test_an_assertion_that_can_fail_still_counts(trees: tuple[Path, Path], new: str) -> None:
+    """Parentheses, calls compared with themselves and conditions that can be false still count."""
+    _edit(trees, "tests/test_grid.py", "    assert n > 0\n", new)
+    assert _items(trees) == []
+
+
+def test_an_assertion_that_could_not_fail_can_be_removed(trees: tuple[Path, Path]) -> None:
+    """Removing an assertion that could never fail is not an item."""
+    for root in trees:
+        _write(root, "tests/test_extra.py", "def test_extra():\n    assert True\n    assert 1 + 1 == 2\n")
+    _write(trees[1], "tests/test_extra.py", "def test_extra():\n    assert 1 + 1 == 2\n")
+    assert _items(trees) == []
+
+
 def test_a_tolerance_removed_with_its_assertion_is_part_of_that_item(trees: tuple[Path, Path]) -> None:
     """Removing an assertion that carried a tolerance gives one item, not one per tolerance."""
     _edit(trees, "tests/test_grid.py", "    np.testing.assert_allclose(n, int(n), atol=0.0)\n", "")
@@ -683,6 +729,53 @@ def test_a_changed_ratchet_setting_is_an_item(trees: tuple[Path, Path]) -> None:
     assert spec_check.find_items(base, head, config) == ["setting-changed: pyproject.toml [tool.coverage-ratchet]"]
 
 
+CHECKER = """\
+\"\"\"A checker.\"\"\"
+
+
+def check(value):
+    return value > 0
+"""
+
+
+@pytest.mark.parametrize(
+    ("text", "items"),
+    [
+        (CHECKER.replace("value > 0", "value >= 0"), ["checker-changed: scripts/spec_check.py"]),
+        (None, ["checker-changed: scripts/spec_check.py"]),
+        (CHECKER.replace("return value > 0", "return (value > 0)  # positive") + "# a comment\n", []),
+    ],
+    ids=["code-changed", "removed", "comments-and-formatting-only"],
+)
+def test_a_changed_checker_is_an_item(trees: tuple[Path, Path], text: str | None, items: list[str]) -> None:
+    """A check script that changes or goes away is an item; one whose code is unchanged is not."""
+    base, head = trees
+    _write(base, "scripts/spec_check.py", CHECKER)
+    if text is None:
+        (head / "scripts").mkdir()
+    else:
+        _write(head, "scripts/spec_check.py", text)
+    assert _items(trees) == items
+
+
+def test_a_checker_added_for_the_first_time_is_not_an_item(trees: tuple[Path, Path]) -> None:
+    """A check script the base branch does not have yet can be added."""
+    _write(trees[1], "scripts/coverage_ratchet.py", CHECKER)
+    _write(trees[1], "scripts/base_tests.py", CHECKER)
+    assert _items(trees) == []
+
+
+def test_a_declared_checker_change_passes(trees: tuple[Path, Path], capsys: pytest.CaptureFixture[str]) -> None:
+    """A checker change declared in the record, with no code change, passes the check."""
+    base, head = trees
+    _write(base, "scripts/base_tests.py", CHECKER)
+    _write(head, "scripts/base_tests.py", CHECKER.replace("value > 0", "value >= 0"))
+    record = '[[change]]\nitem = "checker-changed: scripts/base_tests.py"\nreason = "Counts zero."\n'
+    _write(head, "tests/spec_changes.toml", "# record\n" + record)
+    assert spec_check.main(["--base", str(base), "--head", str(head)]) == 0
+    assert "1 item(s), each declared" in capsys.readouterr().out
+
+
 def test_an_unreadable_coverage_baseline_is_a_usage_error(trees: tuple[Path, Path]) -> None:
     """A baseline that is not JSON stops the check rather than passing it."""
     with pytest.raises(spec_check.UsageError, match="not valid JSON"):
@@ -950,13 +1043,17 @@ def test_main_refuses_a_link_out_of_the_checkout(trees: tuple[Path, Path], capsy
     assert "tests/spec_changes.toml is a link to outside the checkout" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("relative", ["tests", "tests/io", "tests/test_grid.py", ".github/workflows/ci.yml"])
+@pytest.mark.parametrize(
+    "relative", ["tests", "tests/io", "tests/test_grid.py", ".github/workflows/ci.yml", "scripts/spec_check.py"]
+)
 def test_main_refuses_a_linked_test_or_watched_path(
     trees: tuple[Path, Path], capsys: pytest.CaptureFixture[str], relative: str
 ) -> None:
     """A test directory, test file or watched file linked to the base checkout is refused."""
     base, head = trees
     (base / "tests/io").mkdir(exist_ok=True)
+    for root in trees:
+        _write(root, "scripts/spec_check.py", CHECKER)
     target = head / relative
     if target.is_dir():
         shutil.rmtree(target)

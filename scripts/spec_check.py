@@ -21,7 +21,13 @@ Items, by kind:
 ``assert-removed: <file>::<function>``
     A function under the test directories has fewer assertions: ``assert`` statements, calls to
     functions whose name starts with ``assert``, and ``pytest.raises``/``pytest.warns``. Names are
-    followed through the file's imports, so ``from pytest import raises`` counts too.
+    followed through the file's imports, so ``from pytest import raises`` counts too. An assertion
+    that holds whatever the code does is not counted, so replacing one with it is an item:
+    ``assert True`` or another true constant, a non-empty tuple (``assert (x, "message")``),
+    ``not`` of a false constant, ``or`` with such an operand, two identical sides without calls
+    (``assert x is x``; ``x == x`` too, which a test of NaN would also be), and an ``assert*``
+    call whose arguments are all constants (``assertTrue(True)``) or whose first two are identical
+    without calls (``assert_allclose(a, a)``).
 ``cases-removed: <file>::<test>``
     A ``pytest.mark.parametrize`` list of a test (positional or ``argvalues=``) has fewer cases.
 ``skip-added: <file>::<function>``
@@ -48,6 +54,12 @@ Items, by kind:
 ``coverage-lowered: <file>``
     An entry of the coverage baseline named by ``[tool.coverage-ratchet]`` (see
     ``scripts/coverage_ratchet.py``) was lowered, or removed while its source file remains.
+``checker-changed: <file>``
+    A check script named by ``checkers`` (this script, the coverage ratchet, ...) changed or was
+    removed. Python files are compared by syntax tree, so comments and formatting do not count; a
+    script the base branch does not have yet can be added. A pull request is always judged by the
+    base branch's copy of this script, so the item is what keeps a change to it from altering the
+    checks of later pull requests unannounced.
 ``setting-changed: pyproject.toml [<table>]``
     A checker table present on the base branch (pytest, coverage, ruff, ...) changed or was removed.
 ``setting-changed: <file>``
@@ -72,6 +84,7 @@ change how it is judged:
     record = "tests/spec_changes.toml"  # the spec-change record
     settings = ["tool.pytest", "tool.coverage", "tool.ruff"]  # checker tables in pyproject.toml
     files = [".pre-commit-config.yaml", ".github/workflows/*.yml"]  # watched configuration files
+    checkers = ["scripts/spec_check.py"]  # check scripts, compared by syntax tree
     dependencies = ["dependency-groups", "project.optional-dependencies"]
 
 The record is a TOML file with one ``[[change]]`` table per declared item:
@@ -122,10 +135,11 @@ DEFAULT_CONFIG: dict[str, object] = {
         "tool.spec-check",
     ],
     "files": [".pre-commit-config.yaml", ".github/workflows/*.yml", ".github/workflows/*.yaml"],
+    "checkers": ["scripts/spec_check.py", "scripts/base_tests.py", "scripts/coverage_ratchet.py"],
     "dependencies": ["dependency-groups", "project.optional-dependencies"],
 }
 
-_LIST_KEYS = ("src", "tests", "settings", "files", "dependencies")
+_LIST_KEYS = ("src", "tests", "settings", "files", "checkers", "dependencies")
 
 #: Names of pytest/unittest attributes that skip or expect failure.
 _SKIPS = frozenset({"skip", "skipif", "xfail", "importorskip", "skipIf", "skipUnless", "expectedFailure"})
@@ -320,6 +334,59 @@ def _imported_names(tree: ast.Module) -> dict[str, list[list[str]]]:
     return names
 
 
+_NO_VALUE = object()
+
+
+def _literal(node: ast.AST) -> object:
+    """The value of a constant expression, or ``_NO_VALUE`` when it is not one."""
+    try:
+        return ast.literal_eval(node)
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return _NO_VALUE
+
+
+def _without_calls(node: ast.AST) -> bool:
+    return not any(
+        isinstance(n, ast.Call | ast.Await | ast.Yield | ast.YieldFrom | ast.NamedExpr) for n in ast.walk(node)
+    )
+
+
+def _same(a: ast.AST, b: ast.AST) -> bool:
+    """Whether two expressions are written alike and call nothing, so they evaluate alike."""
+    return _without_calls(a) and ast.dump(a) == ast.dump(b)
+
+
+def _always(node: ast.AST, *, true: bool) -> bool:
+    """Whether *node* is true (or false) whatever the code under test does."""
+    if isinstance(node, ast.Tuple | ast.List | ast.Set | ast.Dict):
+        return bool(node.keys if isinstance(node, ast.Dict) else node.elts) == true
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        return _always(node.operand, true=not true)
+    if isinstance(node, ast.BoolOp):
+        combine = any if isinstance(node.op, ast.Or) == true else all
+        return combine(_always(value, true=true) for value in node.values)
+    if (
+        true
+        and isinstance(node, ast.Compare)
+        and len(node.ops) == 1
+        and isinstance(node.ops[0], ast.Eq | ast.Is | ast.LtE | ast.GtE)
+    ):
+        return _same(node.left, node.comparators[0])
+    value = _literal(node)
+    return value is not _NO_VALUE and bool(value) == true
+
+
+def _vacuous_call(node: ast.Call) -> bool:
+    """Whether an ``assert*`` call cannot fail: constant arguments, or the same first two."""
+    args = node.args
+    if not args or any(isinstance(arg, ast.Starred) for arg in args):
+        return False
+    if all(_literal(arg) is not _NO_VALUE for arg in args):
+        return True
+    first, *rest = args
+    return bool(rest) and _same(first, rest[0])
+
+
 class _TestScan(ast.NodeVisitor):
     """Collect, per function, its assertions, parametrize cases, skips and tolerances."""
 
@@ -373,7 +440,7 @@ class _TestScan(ast.NodeVisitor):
         self._enter(node)
 
     def visit_Assert(self, node: ast.Assert) -> None:
-        if self._stack:
+        if self._stack and not _always(node.test, true=True):
             self._current().asserts += 1
         self.generic_visit(node)
 
@@ -390,9 +457,9 @@ class _TestScan(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         if self._stack:
             function = self._current()
-            if any(
-                name[-1].startswith("assert") or name[-2:] in (["pytest", "raises"], ["pytest", "warns"])
-                for name in self._resolve(node.func)
+            names = self._resolve(node.func)
+            if any(name[-2:] in (["pytest", "raises"], ["pytest", "warns"]) for name in names) or (
+                any(name[-1].startswith("assert") for name in names) and not _vacuous_call(node)
             ):
                 function.asserts += 1
             tolerances = [k for k in node.keywords if k.arg in _TOLERANCE_KEYWORDS]
@@ -686,6 +753,26 @@ def _setting_items(base: Path, head: Path, config: dict) -> set[str]:
     return items
 
 
+def _differs(base_path: Path, head_path: Path, label: str) -> bool:
+    """Whether a file's code differs between the trees; Python files are compared by syntax tree."""
+    if not (base_path.is_file() and head_path.is_file()):
+        return True
+    if label.endswith(".py"):
+        return ast.dump(_parse(base_path, label)) != ast.dump(_parse(head_path, label))
+    return base_path.read_bytes() != head_path.read_bytes()
+
+
+def _checker_items(base: Path, head: Path, patterns: list[str]) -> set[str]:
+    """Check scripts of the base branch whose code changed or that are gone."""
+    items = set()
+    for pattern in patterns:
+        for base_path in sorted(base.glob(pattern)):
+            label = base_path.relative_to(base).as_posix()
+            if _differs(base_path, head / label, label):
+                items.add(f"checker-changed: {label}")
+    return items
+
+
 def _markers(requirements: object) -> dict[str, set[str]]:
     """Per package of a dependency group, the environment markers of its entries."""
     markers: dict[str, set[str]] = {}
@@ -749,29 +836,20 @@ def find_items(base: Path, head: Path, config: dict) -> list[str]:
     items = _test_items(base, head, config["tests"])
     items |= _suppression_items(base, head, config["src"])
     items |= _setting_items(base, head, config)
+    items |= _checker_items(base, head, config["checkers"])
     items |= _coverage_items(base, head, config["coverage-baseline"])
     return sorted(items)
 
 
 def code_changes(base: Path, head: Path, directories: list[str]) -> list[str]:
     """Files under *directories* whose code differs; Python files are compared by syntax tree."""
-    changed = []
     labels: set[str] = set()
     for root in (base, head):
         for name in directories:
             for path in (root / name).rglob("*"):
                 if path.is_file() and "__pycache__" not in path.parts:
                     labels.add(path.relative_to(root).as_posix())
-    for label in sorted(labels):
-        base_path, head_path = base / label, head / label
-        if not (base_path.is_file() and head_path.is_file()):
-            changed.append(label)
-        elif label.endswith(".py"):
-            if ast.dump(_parse(base_path, label)) != ast.dump(_parse(head_path, label)):
-                changed.append(label)
-        elif base_path.read_bytes() != head_path.read_bytes():
-            changed.append(label)
-    return changed
+    return [label for label in sorted(labels) if _differs(base / label, head / label, label)]
 
 
 # --- the record and the verdict ------------------------------------------------------------------
@@ -823,7 +901,7 @@ def refuse_outside_links(root: Path, config: dict) -> None:
     paths = [root / "pyproject.toml", root / config["record"]]
     if config["coverage-baseline"]:
         paths.append(root / config["coverage-baseline"])
-    for pattern in config["files"]:
+    for pattern in (*config["files"], *config["checkers"]):
         paths += sorted(root.glob(pattern))
     for name in (*config["src"], *config["tests"]):
         directory = root / name
