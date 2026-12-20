@@ -592,14 +592,19 @@ class _TestScan(ast.NodeVisitor):
         return name in self._bound or (symbol.is_assigned() and not symbol.is_imported())
 
     def _scope(self, node: ast.AST, name: str) -> None:
-        """Visit *node* in the symbol table Python gives it (the enclosing one for an inlined comprehension)."""
+        """Visit *node* in the symbol table Python gives it (the enclosing one for an inlined comprehension).
+
+        Python 3.15 names an anonymous scope ``<lambda>`` where earlier versions name it ``lambda``.
+        """
         parent = self._tables[-1]
         children = parent.get_children() if parent else []
         table = next(
             (
                 c
                 for c in children
-                if c.get_name() == name and c.get_lineno() == node.lineno and c.get_id() not in self._used
+                if c.get_name() in (name, f"<{name}>")
+                and c.get_lineno() == node.lineno
+                and c.get_id() not in self._used
             ),
             None,
         )
