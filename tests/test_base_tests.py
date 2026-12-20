@@ -353,3 +353,13 @@ def test_main_reports_a_usage_problem_without_a_traceback(
     base, head, _ = trees
     assert base_tests.main(["--base", str(base), "--head", str(head), "--work", str(head / "work")]) == 2
     assert capsys.readouterr().err.startswith("error: work directory")
+
+
+def test_run_resolves_a_symlinked_work_directory_into_a_checkout(trees: tuple[Path, Path, Path]) -> None:
+    """A work path that reaches a checkout through a symlink is refused too, not only one from main()."""
+    base, head, _ = trees
+    link = base.parent / "link-to-head"
+    link.symlink_to(head, target_is_directory=True)
+    with pytest.raises(ValueError, match="must not be inside the checkout"):
+        base_tests.run(base, head, link / "work")
+    assert not (head / "work").exists()

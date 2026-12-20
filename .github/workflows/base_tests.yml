@@ -41,6 +41,10 @@ jobs:
                   path: head
                   fetch-depth: 0
                   persist-credentials: false
+                  # Running pull request code is the point of this job, forks included. It is safe
+                  # here for the reasons at the top of this file: read-only token, no secrets, no
+                  # cache, no persisted credentials.
+                  allow-unsafe-pr-checkout: true # zizmor: ignore[unsafe-checkout] -- see the comment above
 
             - name: Merge main into it
               env:

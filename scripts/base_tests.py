@@ -19,9 +19,9 @@ that ends early fails it as well, because its report is missing or incomplete. T
 report is read, and its outcomes kept in memory, before any code under test runs, so nothing the
 code under test does can change what it is compared with.
 
-What the check does not guard against is code under test that tampers with its own test run: it
-runs as the same user as this script, so it could, for example, write a JUnit report of its own
-and end the process.
+What the check does not guard against is code under test that tampers with its own test run or
+with this script: it runs as the same user as this script, so it could, for example, write a JUnit
+report of its own and end the process, or signal or alter this script's process.
 
 The script uses the standard library only, because it runs before the work tree's environment
 exists. Configuration, read from the base branch's ``pyproject.toml``::
@@ -291,6 +291,7 @@ def _report(problems: list[str]) -> int:
 
 def run(base: Path, head: Path, work: Path) -> int:
     """Build both trees, run pytest in each, and judge the code under test. Returns an exit status."""
+    base, head, work = base.resolve(), head.resolve(), work.resolve()
     for checkout in (base, head):
         if work.is_relative_to(checkout):
             raise ValueError(f"work directory {work} must not be inside the checkout {checkout}")
