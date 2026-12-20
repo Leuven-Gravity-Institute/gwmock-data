@@ -71,6 +71,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import difflib
 import io
 import re
 import sys
@@ -272,7 +273,7 @@ class _TestScan(ast.NodeVisitor):
             tolerances = [k for k in node.keywords if k.arg in _TOLERANCE_KEYWORDS]
             if tolerances:
                 bare = ast.Call(node.func, node.args, [k for k in node.keywords if k not in tolerances])
-                where = ast.dump(bare)
+                where = ast.unparse(bare)
                 for keyword in tolerances:
                     function.tolerances.setdefault(str(keyword.arg), []).append((where, _number(keyword.value)))
         self.generic_visit(node)
@@ -307,7 +308,7 @@ def _not_looser(base: object, head: object) -> bool:
 
 
 def _settle(base: list[object], head: list[object]) -> tuple[bool, list[object], list[object]]:
-    """Compare the tolerances of one group: whether one was loosened, and the values left unpaired.
+    """Compare the tolerances passed to one call: whether one was loosened, and what is unpaired.
 
     A value kept exactly is unchanged. Of the rest, as many on each side are paired in source
     order; otherwise, since any base value could be the one a head value replaced, each head value
@@ -334,22 +335,37 @@ def _loosened(base: list[tuple[str, object]], head: list[tuple[str, object]], *,
     """Whether the tolerances *head* of one name are looser than *base*.
 
     The tolerances passed to the same call (the call without its tolerance arguments) are
-    compared first. What a call has on one side only is a call edited, added or removed; those
-    values are then compared across calls the same way. A base value left over went with a
-    removed call, which is allowed only when *removed* (assertions were removed, and are reported
-    as such); a head value left over belongs to an added call.
+    compared first. A call found on one side only was edited, added or removed: each edited call
+    is paired with the most similar call left on the other side, and its tolerance compared with
+    that call's. A base value left over went with a removed call, which is allowed only when
+    *removed* (assertions were removed, and are reported as such); a head value left over belongs
+    to an added call.
     """
-    calls = dict.fromkeys(where for where, _ in (*base, *head))
-    unpaired_base: list[object] = []
-    unpaired_head: list[object] = []
-    for call in calls:
+    unpaired_base: list[tuple[str, object]] = []
+    unpaired_head: list[tuple[str, object]] = []
+    for call in dict.fromkeys(where for where, _ in (*base, *head)):
         loosened, left_base, left_head = _settle([v for w, v in base if w == call], [v for w, v in head if w == call])
         if loosened:
             return True
-        unpaired_base += left_base
-        unpaired_head += left_head
-    loosened, left_base, _ = _settle(unpaired_base, unpaired_head)
-    return loosened or (bool(left_base) and not removed)
+        unpaired_base += [(call, v) for v in left_base]
+        unpaired_head += [(call, v) for v in left_head]
+    pairs = sorted(
+        (
+            (-difflib.SequenceMatcher(None, b[0], h[0]).ratio(), i, j)
+            for i, b in enumerate(unpaired_base)
+            for j, h in enumerate(unpaired_head)
+        )
+    )
+    paired_base: set[int] = set()
+    paired_head: set[int] = set()
+    for _, i, j in pairs:
+        if i in paired_base or j in paired_head:
+            continue
+        paired_base.add(i)
+        paired_head.add(j)
+        if not _not_looser(unpaired_base[i][1], unpaired_head[j][1]):
+            return True
+    return len(paired_base) < len(unpaired_base) and not removed
 
 
 def suppression_count(path: Path) -> int:

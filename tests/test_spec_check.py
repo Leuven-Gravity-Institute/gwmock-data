@@ -252,6 +252,18 @@ def test_an_added_assertion_beside_an_edited_one_is_not_an_item(trees: tuple[Pat
     assert _two_calls(trees, base, head) == ["tolerance-loosened: tests/test_two.py::test_two atol"]
 
 
+def test_an_edited_call_is_compared_with_the_call_it_resembles(trees: tuple[Path, Path]) -> None:
+    """An edited call taking the value of another, removed call is still a raised tolerance."""
+    base = "    assert np.allclose(x, 1, atol=1e-9)\n    assert np.allclose(y, 2, atol=1e-6)\n"
+    head = "    assert np.allclose(x + 0, 1, atol=1e-6)\n"
+    assert _two_calls(trees, base, head) == [
+        "assert-removed: tests/test_two.py::test_two",
+        "tolerance-loosened: tests/test_two.py::test_two atol",
+    ]
+    head = "    assert np.allclose(y + 0, 2, atol=1e-6)\n"
+    assert _two_calls(trees, base, head) == ["assert-removed: tests/test_two.py::test_two"]
+
+
 def test_a_removed_assertion_in_a_helper_is_an_item(trees: tuple[Path, Path]) -> None:
     """A removed assertion in a helper is an item."""
     _edit(trees, "tests/test_grid.py", "    assert np.allclose(a, b, rtol=0.0, atol=1e-12)\n", "    pass\n")
