@@ -97,6 +97,14 @@ protected = ["tests"]
 plugins = ["pytest_cov", "pytest_mock"]
 sync-args = ["--group", "dev"]
 
+[tool.spec-check]
+# scripts/spec_check.py: a pull request that weakens a check (removes a test or an assertion, adds a
+# skip, loosens a tolerance, relaxes a checker setting, ...) must declare it in the record and must
+# not change code under these source directories.
+src = ["src"]
+tests = ["tests"]
+record = "tests/spec_changes.toml"
+
 [tool.pytest.ini_options]
 addopts = "--cov-report xml:coverage.xml --cov src --cov-append -m 'not integration' --cov-report=term-missing"
 pythonpath = ["src", "scripts"]
