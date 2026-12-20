@@ -60,7 +60,8 @@ Items, by kind:
     ``scripts/coverage_ratchet.py``) was lowered, or removed while its source file remains.
 ``checker-changed: <file>``
     A check script named by ``checkers`` (this script, the coverage ratchet, ...), or a module
-    beside it that it imports (followed in turn), changed or was removed. Python files are compared by syntax tree, so comments and formatting do not count; a
+    beside it that it imports (followed in turn, with the packages it is in), changed or was
+    removed. Only ``import`` statements are followed, not ``importlib`` or ``exec``. Python files are compared by syntax tree, so comments and formatting do not count; a
     script the base branch does not have yet can be added. A pull request is always judged by the
     base branch's copy of this script, so the item is what keeps a change to it from altering the
     checks of later pull requests unannounced.
@@ -833,10 +834,13 @@ def _differs(base_path: Path, head_path: Path, label: str) -> bool:
 
 
 def _local_imports(path: Path, top: Path) -> set[Path]:
-    """The modules under *top* that *path* imports.
+    """The modules under *top* that *path* imports, with the packages they are in.
 
     *top* is the directory of the check script being followed: a script run as
-    ``python scripts/check.py`` finds the modules there first on its import path.
+    ``python scripts/check.py`` finds the modules there first on its import path. Importing
+    ``a.b`` also runs ``a/__init__.py``, so each package's initializer is included. Only
+    ``import`` statements are read: ``importlib``, ``__import__``, ``runpy`` or ``exec`` are not
+    followed.
     """
     try:
         tree = ast.parse(path.read_bytes())
@@ -847,10 +851,13 @@ def _local_imports(path: Path, top: Path) -> set[Path]:
         if isinstance(node, ast.Import):
             stems += [top.joinpath(*alias.name.split(".")) for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
+            if node.level > len(path.parents):
+                continue
             package = path.parents[node.level - 1] if node.level else top
             module = package.joinpath(*(node.module or "").split(".")) if node.module else package
             stems += [module, *(module / alias.name for alias in node.names)]
     candidates = {p for stem in stems for p in (stem.with_suffix(".py"), stem / "__init__.py")}
+    candidates |= {package / "__init__.py" for stem in stems for package in stem.parents}
     return {p for p in candidates if p.is_file() and p.is_relative_to(top)}
 
 

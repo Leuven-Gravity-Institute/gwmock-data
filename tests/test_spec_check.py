@@ -816,6 +816,24 @@ def test_a_changed_module_a_checker_imports_is_an_item(trees: tuple[Path, Path],
     assert _items(trees) == sorted([f"checker-changed: {path}", "checker-changed: scripts/inner.py"])
 
 
+@pytest.mark.parametrize("statement", ["import pkg.helper", "from pkg.helper import check", "from pkg import helper"])
+def test_a_changed_package_initializer_a_checker_imports_is_an_item(trees: tuple[Path, Path], statement: str) -> None:
+    """Importing a module from a package runs the package's initializer, so it is part of the checker."""
+    for root in trees:
+        _write(root, "scripts/base_tests.py", statement + "\n")
+        _write(root, "scripts/pkg/__init__.py", CHECKER)
+        _write(root, "scripts/pkg/helper.py", CHECKER)
+    _write(trees[1], "scripts/pkg/__init__.py", CHECKER.replace("value > 0", "value >= 0"))
+    assert _items(trees) == ["checker-changed: scripts/pkg/__init__.py"]
+
+
+def test_an_impossible_relative_import_in_a_checker_is_ignored(trees: tuple[Path, Path]) -> None:
+    """A relative import reaching above the file system root is not followed, and does not crash the check."""
+    for root in trees:
+        _write(root, "scripts/base_tests.py", "from " + "." * 64 + " import helper\n")
+    assert _items(trees) == []
+
+
 def test_a_checker_added_for_the_first_time_is_not_an_item(trees: tuple[Path, Path]) -> None:
     """A check script the base branch does not have yet can be added."""
     _write(trees[1], "scripts/coverage_ratchet.py", CHECKER)
