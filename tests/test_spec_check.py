@@ -629,7 +629,7 @@ def test_a_name_only_assigned_over_an_imported_skip_is_not_a_skip(trees: tuple[P
 @pytest.mark.parametrize(
     "binding",
     [
-        "    def helper():\n        skip = 1\n        return skip\n",
+        "    def helper():\n        skip = 1\n",
         "    _ = [skip for skip in range(3)]\n",
         "    class C:\n        skip = 1\n",
         "    global skip\n    skip = None\n",
