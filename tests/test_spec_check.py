@@ -641,11 +641,57 @@ def test_a_tolerance_in_a_mapping_passed_elsewhere_is_compared(
     assert found == [f"tolerance-loosened: tests/test_two.py::test_two {key}" for key in items]
 
 
-def test_a_tolerance_in_a_fixture_s_mapping_is_compared(trees: tuple[Path, Path]) -> None:
-    """A fixture's mapping may reach a call as ``**opts`` from another file, so it is followed."""
+@pytest.mark.parametrize(
+    ("helper", "call", "where"),
+    [
+        ("@pytest.fixture\ndef opts():\n    return {}", "**opts", "tests/conftest.py::opts"),
+        ("def make():\n    return {}", "**make()", "tests/conftest.py::make"),
+    ],
+    ids=["fixture", "helper"],
+)
+def test_a_tolerance_in_a_mapping_returned_from_another_file_is_compared(
+    trees: tuple[Path, Path], helper: str, call: str, where: str
+) -> None:
+    """A fixture or helper whose mapping a test in another file passes as ``**name`` is followed."""
+    for root in trees:
+        _write(
+            root,
+            "tests/test_two.py",
+            f"import numpy as np\n\n\ndef test_two(x, y, opts):\n    assert np.allclose(x, y, {call})\n",
+        )
     for root, value in zip(trees, ("{}", '{"rtol": 1e-3}'), strict=True):
-        _write(root, "tests/conftest.py", f"import pytest\n\n\n@pytest.fixture\ndef opts():\n    return {value}\n")
-    assert _items(trees) == ["tolerance-loosened: tests/conftest.py::opts rtol"]
+        _write(root, "tests/conftest.py", "import pytest\n\n\n" + helper.replace("{}", value) + "\n")
+    assert _items(trees) == [f"tolerance-loosened: {where} rtol"]
+
+
+def test_a_tolerance_in_a_helper_s_mapping_in_the_same_file_is_compared(trees: tuple[Path, Path]) -> None:
+    """A helper whose mapping a test passes as ``**make()`` is followed."""
+    for root, value in zip(trees, ("{}", '{"rtol": 1e-3}'), strict=True):
+        _write(
+            root,
+            "tests/test_two.py",
+            f"import numpy as np\n\n\ndef make():\n    return {value}\n\n\n"
+            "def test_two(x, y):\n    assert np.allclose(x, y, atol=0.0, **make())\n",
+        )
+    assert _items(trees) == ["tolerance-loosened: tests/test_two.py::make rtol"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '@pytest.fixture\ndef payload():\n    return {"rtol": {}}\n',
+        (
+            "def test_one(x, y, opts):\n    assert np.allclose(x, y, **opts)\n\n\n"
+            'def test_two():\n    opts = {"rtol": {}}\n    assert opts\n'
+        ),
+    ],
+    ids=["fixture-never-passed", "same-name-in-another-function"],
+)
+def test_a_mapping_passed_nowhere_it_is_bound_is_not_followed(trees: tuple[Path, Path], text: str) -> None:
+    """A fixture no test passes as ``**name``, or a name passed so only by another function, is data."""
+    for root, value in zip(trees, ("1e-9", "1e-3"), strict=True):
+        _write(root, "tests/test_two.py", "import numpy as np\nimport pytest\n\n\n" + text.replace("{}", value))
+    assert _items(trees) == []
 
 
 @pytest.mark.parametrize(
