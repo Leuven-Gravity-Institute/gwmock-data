@@ -89,7 +89,7 @@ Items, by kind:
     or binds ``__init_subclass__``. A name is judged by what the module binds it to at its top
     level: an import, an assignment such as ``needs = pytest.mark.skipif(...)``, or a class; a name
     bound more than once, declared ``global`` anywhere or with an attribute stored anywhere is
-    judged by every binding. Every name is in doubt in a module with a star import from anything
+    judged by every binding. Nothing is taken as collected in a module with a star import from anything
     but pytest or unittest, and in one whose code run on import (its top level, class bodies,
     decorators and the module's functions these name) reads ``exec``, ``eval``, ``setattr``,
     ``delattr``, ``globals``, ``locals``, ``vars``, ``__import__``, ``importlib.import_module`` or
@@ -675,8 +675,8 @@ def _top_level_names(tree: ast.Module) -> _TopNames:
             pending += ast.iter_child_nodes(node)
     for rebound in _rebound_anywhere(tree):
         bind(rebound, None)
-    top = (names, bool(names.pop("*", None)))
-    return names, top[1] or _rebinds_at_run_time(tree, top)
+    unknown_star = bool(names.pop("*", None))
+    return names, unknown_star or _rebinds_at_run_time(tree, names)
 
 
 def _rebound_anywhere(tree: ast.Module) -> list[str]:
@@ -690,7 +690,7 @@ def _rebound_anywhere(tree: ast.Module) -> list[str]:
     return names
 
 
-def _rebinds_at_run_time(tree: ast.Module, top: _TopNames) -> bool:
+def _rebinds_at_run_time(tree: ast.Module, names: dict[str, list[_TopBinding]]) -> bool:
     """Whether code that runs on import may read a name standing for one of _DYNAMIC or ``sys.modules``.
 
     That is the module's own code and its classes' bodies (lambdas included), with each function
@@ -703,7 +703,7 @@ def _rebinds_at_run_time(tree: ast.Module, top: _TopNames) -> bool:
     while pending:
         node = pending.pop()
         if isinstance(node, ast.Name | ast.Attribute):
-            for meaning in _top_level_meanings(_dotted(node), top):
+            for meaning in _top_level_meanings(_dotted(node), names):
                 called = meaning[1:] if meaning and meaning[0] == "builtins" else meaning
                 if called in _DYNAMIC or (meaning or [])[:2] == ["sys", "modules"]:
                     return True
@@ -717,28 +717,30 @@ def _rebinds_at_run_time(tree: ast.Module, top: _TopNames) -> bool:
     return False
 
 
-def _top_level_meanings(parts: list[str], top: _TopNames, seen: frozenset[str] = frozenset()) -> list[list[str] | None]:
+def _top_level_meanings(
+    parts: list[str], names: dict[str, list[_TopBinding]], seen: frozenset[str] = frozenset()
+) -> list[list[str] | None]:
     """Everything the dotted name *parts*, read at the top of the module, may stand for.
 
-    A name the module binds stands for each thing it is bound to (an alias followed in turn, a
-    class as ``["<class>", name, ...]``), one it does not bind for itself as written, and None
-    stands for something not known: a name not dotted, one bound otherwise, or one a star import of
-    another module may bind.
+    A name the module binds (*names*, from _top_level_names) stands for each thing it is bound to
+    (an alias followed in turn, a class as ``["<class>", name, ...]``), one it does not bind for
+    itself as written, and None stands for something not known: a name not dotted, or one bound
+    otherwise. A module where any name may be bound otherwise is not judged by this: nothing in it
+    is taken as certainly collected (see _collected).
     """
-    names, unknown_star = top
     if not parts:
         return [None]
     first, rest = parts[0], parts[1:]
     if first not in names:
-        return [parts, None] if unknown_star else [parts]
+        return [parts]
     if first in seen:
         return [None]
-    meanings: list[list[str] | None] = [None] if unknown_star else []
+    meanings: list[list[str] | None] = []
     for binding in names[first]:
         if binding is None:
             meanings.append(None)
         elif binding[0] == "alias":
-            meanings += _top_level_meanings([*binding[1], *rest], top, seen | {first})
+            meanings += _top_level_meanings([*binding[1], *rest], names, seen | {first})
         elif binding[0] == "class":
             meanings.append(["<class>", *binding[1], *rest])
         else:
@@ -1418,7 +1420,7 @@ class _TestScan(ast.NodeVisitor):
 
     def _top_level(self, node: ast.AST) -> list[list[str] | None]:
         """What *node*, read at the top of the module, may stand for: see _top_level_meanings."""
-        return _top_level_meanings(_dotted(node), self._top_names)
+        return _top_level_meanings(_dotted(node), self._top_names[0])
 
     def _is_mark(self, decorator: ast.expr) -> bool:
         """Whether *decorator* is certainly a ``pytest.mark`` one, which leaves a test collected."""

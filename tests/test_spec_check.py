@@ -1704,7 +1704,7 @@ SKIP_OFF = '        pytest.skip("off")\n'
         ),
         (
             "import sys\nfrom pytest import mark\n",
-            'sys.modules[__name__].mark = pytest.fixture(autouse=True)\n\n\n@mark\ndef test_off():\n    pytest.skip("off")\n',
+            'module = sys.modules[__name__]\nmodule.mark = pytest.fixture(autouse=True)\n\n\n@mark\ndef test_off():\n    pytest.skip("off")\n',
             "test_off",
         ),
     ],
