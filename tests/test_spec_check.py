@@ -1071,30 +1071,59 @@ def test_pytest_raises_replaced_in_a_test_file_is_an_item(trees: tuple[Path, Pat
         (trees[1] / relative).unlink()
 
 
+REPLACED = ["raises-replaced: tests/test_other.py"]
+
+
 @pytest.mark.parametrize(
     ("before", "after", "items"),
     [
-        ("self.raises = None", "pytest.raises = contextlib.nullcontext", ["raises-replaced: tests/test_other.py"]),
+        ("self.raises = None", "pytest.raises = contextlib.nullcontext", REPLACED),
         (
             'monkeypatch.setattr(pytest, "raises", None)',
             'monkeypatch.setattr(pytest, "raises", contextlib.nullcontext)',
-            ["raises-replaced: tests/test_other.py"],
+            REPLACED,
         ),
-        ("pytest.raises = None", "pytest.raises = contextlib.nullcontext", ["raises-replaced: tests/test_other.py"]),
-        ("pytest.raises = None\n    x = 1", "x = 1\n    pytest.raises = None", []),
+        ("pytest.raises = None", "pytest.raises = contextlib.nullcontext", REPLACED),
+        (
+            "replacement = pytest.raises\n    pytest.raises = replacement",
+            "replacement = contextlib.nullcontext\n    pytest.raises = replacement",
+            REPLACED,
+        ),
+        ("pytest.raises = None\n    x = 1", "x = 1\n    pytest.raises = None", REPLACED),
+        ("pytest.raises = None", "pytest.raises = (None)  # reformatted", []),
+        ("x = 1", "x = 2", []),
         ("x = 1", 'assert getattr(pytest, "raises") and hasattr(pytest, "warns")', []),
+        ("x = 1", 'getattr = setattr\n    getattr(pytest, "raises", contextlib.nullcontext)', REPLACED),
         ("x = 1", 'with pytest.raises(ValueError, match="raises"):\n        raise ValueError("it raises")', []),
-        ("x = 1", 'data = {"pytest": 1}', ["raises-replaced: tests/test_other.py"]),
+        ("x = 1", 'configure(match="raises")', REPLACED),
+        ("x = 1", 'data = {"pytest": 1}', REPLACED),
     ],
-    ids=["changed-in-place", "new-value", "new-assigned-value", "moved", "read-only", "match", "data-key"],
+    ids=[
+        "changed-in-place",
+        "new-value",
+        "new-assigned-value",
+        "value-behind-a-name",
+        "moved",
+        "reformatted",
+        "no-site",
+        "read-only",
+        "shadowed-getattr",
+        "match",
+        "match-elsewhere",
+        "data-key",
+    ],
 )
-def test_a_replacement_site_is_compared_by_what_it_says(
+def test_a_file_that_may_replace_raises_is_an_item_when_its_code_changes(
     trees: tuple[Path, Path], before: str, after: str, items: list[str]
 ) -> None:
-    """A site changed in place is new; one that only moved is not; reads and ``match=`` are no site.
+    """A file with a replacement site is an item when its code changes, whatever part changed.
 
-    ``{"pytest": 1}`` replaces nothing, but has the shape of ``patch.dict(sys.modules, {"pytest":
-    ...})``, so it is reported, to be declared.
+    What the replacement puts in place, and when it runs, may be set anywhere in the file. Only
+    formatting and comments may change freely, and a file with no site may change at all. The
+    builtin ``getattr`` and ``hasattr``, and the ``match=`` of ``pytest.raises``, are no site;
+    a ``getattr`` the file binds, and ``match=`` on another call, are. ``{"pytest": 1}`` replaces
+    nothing, but has the shape of ``patch.dict(sys.modules, {"pytest": ...})``, so it is reported,
+    to be declared.
     """
     _write(trees[0], "tests/test_other.py", REPLACING_TEST.format(before))
     _write(trees[1], "tests/test_other.py", REPLACING_TEST.format(after))
