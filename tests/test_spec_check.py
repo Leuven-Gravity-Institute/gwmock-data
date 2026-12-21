@@ -614,8 +614,23 @@ def test_a_tolerance_added_no_looser_than_the_default_is_not_an_item(
         ('opts = {"rtol": 1e-9}', "opts = {}", ["rtol"]),
         ('opts = {"rtol": 1e-3}', 'opts = {"rtol": 1e-9}', []),
         ('opts = {"a": 1}', 'opts = {"a": 2, "b": 3}', []),
+        ("opts = {**more}", 'opts = {**more, "rtol": 1e-3}', ["rtol"]),
+        ("more = {}\n    opts = {**more}", 'more = {"rtol": 1e-3}\n    opts = {**more}', ["rtol"]),
+        ("opts = {}", "opts = {make: 1e-3}", ["abs", "atol", "rel", "rtol"]),
+        ("opts = {}", 'opts = {k: v for k, v in [("rtol", 1e-3)]}', ["abs", "atol", "rel", "rtol"]),
     ],
-    ids=["key-added", "keyword-added", "raised", "removed", "lowered", "other-keys"],
+    ids=[
+        "key-added",
+        "keyword-added",
+        "raised",
+        "removed",
+        "lowered",
+        "other-keys",
+        "merged",
+        "through-another-mapping",
+        "computed-key",
+        "comprehension",
+    ],
 )
 def test_a_tolerance_in_a_mapping_passed_elsewhere_is_compared(
     trees: tuple[Path, Path], old: str, new: str, items: list[str]
@@ -624,6 +639,30 @@ def test_a_tolerance_in_a_mapping_passed_elsewhere_is_compared(
     call = "    assert np.allclose(x, y, atol=0.0, **opts)\n"
     found = _added_keyword(trees, f"    {old}\n{call}", f"    {new}\n{call}")
     assert found == [f"tolerance-loosened: tests/test_two.py::test_two {key}" for key in items]
+
+
+def test_a_tolerance_in_a_fixture_s_mapping_is_compared(trees: tuple[Path, Path]) -> None:
+    """A fixture's mapping may reach a call as ``**opts`` from another file, so it is followed."""
+    for root, value in zip(trees, ("{}", '{"rtol": 1e-3}'), strict=True):
+        _write(root, "tests/conftest.py", f"import pytest\n\n\n@pytest.fixture\ndef opts():\n    return {value}\n")
+    assert _items(trees) == ["tolerance-loosened: tests/conftest.py::opts rtol"]
+
+
+@pytest.mark.parametrize(
+    ("base", "head"),
+    [
+        ('payload = {"rtol": 1e-9}', 'payload = {"rtol": 1e-3}'),
+        ('payload = {"a": 1}', 'payload = {"a": 1, "rel": 2}'),
+        ("payload = dict(more)", "payload = dict(more, rtol=1e-3)"),
+    ],
+    ids=["raised", "gained", "gained-by-dict"],
+)
+def test_a_mapping_that_never_reaches_a_call_is_not_followed(trees: tuple[Path, Path], base: str, head: str) -> None:
+    """Data that only happens to have a tolerance's name as a key is not a tolerance."""
+    assert _added_keyword(trees, f"    {base}\n    assert payload\n", f"    {head}\n    assert payload\n") == []
+    for root, line in zip(trees, (base, head), strict=True):
+        _write(root, "tests/test_two.py", f"{line}\n\n\ndef test_two():\n    assert payload\n")
+    assert _items(trees) == []
 
 
 def test_a_new_call_to_another_function_does_not_take_an_edited_call_s_place(trees: tuple[Path, Path]) -> None:

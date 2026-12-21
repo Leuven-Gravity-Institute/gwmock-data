@@ -73,10 +73,12 @@ Items, by kind:
     ``testing.assert_allclose``, ``rel`` and ``abs`` of ``pytest.approx``. For any other function
     the default is not known, so any value it gains is an item. ``**mapping`` arguments may pass
     any tolerance: adding, changing or replacing them is an item, and so is dropping them from one
-    of the functions above. A ``{...}`` mapping is followed like a call to a function whose default
-    is not known, so a tolerance key it gains, raises or drops is an item wherever it is passed.
-    A tolerance passed by position, or a mapping changed in place (``opts["rtol"] = ...``), is not
-    followed.
+    of the functions above. A mapping (``{...}``, a dict comprehension or ``dict(...)``) that may
+    reach a call as ``**mapping`` (written there, bound to a name the file passes as ``**name``, or
+    returned by a fixture) is followed like a call to a function whose default is not known: a
+    tolerance key it gains, raises or drops is an item, and so is a key it computes. Other mappings
+    are data and are not followed. A tolerance passed by position, or a mapping changed in place
+    (``opts["rtol"] = ...``, ``opts.update(...)``), is not followed.
 ``suppression-added: <file>``
     A source file has more ``# type: ignore``, ``# pyright: ignore``, ``# noqa`` or
     ``# pragma: no cover`` / ``no branch`` suppressions of any one kind and rule code (one removed
@@ -320,17 +322,20 @@ class _Function:
         written: str,
         named: dict[str, ast.expr],
         spread: list[ast.expr],
-        defaults: dict[str, float],
+        defaults: dict[str, float] | None,
     ) -> None:
         """Record the tolerances one call to *written*, in the form *where*, sets (or one mapping does).
 
         *named* are the ones it names; any other it may set through *spread* (``**mapping``
         arguments, which stand for the value as written) or leaves at the default. A known function
         (with *defaults*) is followed only for the tolerances it takes, since passing another fails.
+        With *defaults* None (a ``dict(...)`` that never reaches a call), only what it names is.
         """
         self.calls[where] += 1
         for key, value in named.items():
             self.tolerances.setdefault(key, []).append((where, _number(value)))
+        if defaults is None:
+            return
         mappings = ", ".join("**" + ast.unparse(value) for value in spread)
         self.callees[where] = "tolerance" if defaults else written
         self.written[where] = written
@@ -605,6 +610,45 @@ def _vacuous_call(name: list[str], node: ast.Call) -> bool:
     return equal or _same(first, second)
 
 
+def _builds_dict(node: ast.Call) -> bool:
+    return isinstance(node.func, ast.Name) and node.func.id == "dict"
+
+
+def _passed_mappings(tree: ast.Module) -> set[int]:
+    """The ids of the mappings in *tree* that may reach a call as ``**mapping``.
+
+    A mapping is a ``{...}`` literal, a dict comprehension or a ``dict(...)`` call. It may reach a
+    call when it is written there as ``**mapping``, bound to a name the module passes as ``**name``
+    anywhere (inside a call or another mapping), or returned or yielded by a function of such a name
+    or by a fixture. Scopes are not followed: one ``**name`` makes every binding of that name count.
+    """
+    spread: set[str] = set()
+    for node in ast.walk(tree):
+        values = []
+        if isinstance(node, ast.Call):
+            values = [k.value for k in node.keywords if k.arg is None]
+        elif isinstance(node, ast.Dict):
+            values = [v for k, v in zip(node.keys, node.values, strict=True) if k is None]
+        spread |= {v.id for v in values if isinstance(v, ast.Name)}
+    found: list[ast.expr | None] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            found += [k.value for k in node.keywords if k.arg is None]
+        elif isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(t, ast.Name) and t.id in spread for t in targets):
+                found.append(node.value)
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and (
+            node.name in spread or any("fixture" in ast.unparse(d) for d in node.decorator_list)
+        ):
+            found += [n.value for n in ast.walk(node) if isinstance(n, ast.Return | ast.Yield)]
+    return {
+        id(value)
+        for value in found
+        if isinstance(value, ast.Dict | ast.DictComp) or (isinstance(value, ast.Call) and _builds_dict(value))
+    }
+
+
 class _TestScan(ast.NodeVisitor):
     """Collect, per function, its assertions, parametrize cases, skips and tolerances."""
 
@@ -613,8 +657,12 @@ class _TestScan(ast.NodeVisitor):
         imported: dict[str, list[list[str]]] | None = None,
         bound: set[str] | None = None,
         table: symtable.SymbolTable | None = None,
+        mappings: set[int] | None = None,
     ) -> None:
         self.functions: dict[str, _Function] = {"<module>": _Function()}
+        # The ids of the mappings (``{...}``, comprehensions, ``dict(...)``) that may reach a call
+        # as ``**mapping``: see _passed_mappings.
+        self._mappings = mappings or set()
         self._stack: list[str] = []
         self._imported = imported or {}
         # The names the module binds other than by import, and Python's own scopes from the module's
@@ -743,6 +791,8 @@ class _TestScan(ast.NodeVisitor):
         self._nested(node)
 
     def visit_DictComp(self, node: ast.DictComp) -> None:
+        if id(node) in self._mappings:
+            self._current().record("{}", "{}", {}, [node], {})
         self._nested(node)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -785,30 +835,29 @@ class _TestScan(ast.NodeVisitor):
                 ast.unparse(node.func),
                 {str(k.arg): k.value for k in tolerances},
                 [k.value for k in node.keywords if k.arg is None],
-                _tolerance_defaults(self._judged(node.func, names)),
+                _tolerance_defaults(self._judged(node.func, names))
+                if id(node) in self._mappings or not _builds_dict(node)
+                else None,
             )
         self.generic_visit(node)
 
     def visit_Dict(self, node: ast.Dict) -> None:
-        # A mapping that may be passed as ``**mapping`` (bound to a name and passed elsewhere) is
-        # followed like a call to a function whose defaults are not known: a tolerance it gains
-        # by key is an item.
-        named = {
-            key.value: value
-            for key, value in zip(node.keys, node.values, strict=True)
-            if isinstance(key, ast.Constant) and key.value in _TOLERANCE_KEYWORDS
-        }
-        if named:
-            rest = [
-                (key, value)
-                for key, value in zip(node.keys, node.values, strict=True)
-                if not (isinstance(key, ast.Constant) and key.value in _TOLERANCE_KEYWORDS)
-            ]
-            bare: ast.expr = ast.Dict([k for k, _ in rest], [v for _, v in rest])
-        else:
-            bare = node
-        spread = [value for key, value in zip(node.keys, node.values, strict=True) if key is None]
-        self._current().record(ast.unparse(bare), "{}", named, spread, {})
+        # A mapping that reaches a call as ``**mapping`` is followed like a call to a function whose
+        # defaults are not known: a tolerance it gains by key is an item. A key it computes may be
+        # any tolerance, so it stands for the value as written, like a ``**`` entry.
+        if id(node) in self._mappings:
+            named: dict[str, ast.expr] = {}
+            rest: list[tuple[ast.expr | None, ast.expr]] = []
+            spread: list[ast.expr] = []
+            for key, value in zip(node.keys, node.values, strict=True):
+                if isinstance(key, ast.Constant) and key.value in _TOLERANCE_KEYWORDS:
+                    named[key.value] = value
+                elif key is None or not isinstance(key, ast.Constant):
+                    spread.append(value if key is None else ast.Dict([key], [value]))
+                else:
+                    rest.append((key, value))
+            bare = ast.Dict([k for k, _ in rest], [v for _, v in rest])
+            self._current().record(ast.unparse(bare), "{}", named, spread, {})
         self.generic_visit(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
@@ -829,7 +878,9 @@ class _TestScan(ast.NodeVisitor):
 def scan_tests(path: Path, label: str) -> _TestScan:
     """Scan one Python file under the test directories."""
     tree = _parse(path, label)
-    scan = _TestScan(_imported_names(tree), _module_bindings(tree), _symbol_table(path.read_bytes(), label))
+    scan = _TestScan(
+        _imported_names(tree), _module_bindings(tree), _symbol_table(path.read_bytes(), label), _passed_mappings(tree)
+    )
     scan.visit(tree)
     return scan
 
