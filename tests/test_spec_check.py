@@ -1567,6 +1567,62 @@ SKIP_OFF = '        pytest.skip("off")\n'
             "        def test_off(self):\n    " + SKIP_OFF,
             "TestOuter.TestInner.test_off",
         ),
+        (
+            "",
+            "class TestNew:\n    __init__ = lambda self: None\n\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        ("", "class TestNew:\n    __new__ = dict\n\n    def test_off(self):\n" + SKIP_OFF, "TestNew.test_off"),
+        ("", "class TestNew:\n    __test__ = False\n\n    def test_off(self):\n" + SKIP_OFF, "TestNew.test_off"),
+        (
+            "",
+            "class Base:\n    def __init_subclass__(cls):\n        pass\n\n\n"
+            "class TestNew(Base):\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "import dataclasses\n",
+            "@dataclasses.dataclass\nclass Base:\n    x: int = 0\n\n\n"
+            "class TestNew(Base):\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "",
+            "class Base:\n    pass\n\n\nBase = dict\n\n\nclass TestNew(Base):\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "import unittest\n",
+            "class Fake:\n    class TestCase:\n        def __init__(self):\n            pass\n\n\n"
+            "unittest = Fake\n\n\nclass TestNew(unittest.TestCase):\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "from pytest import mark\n",
+            'mark = pytest.fixture(autouse=True)\n\n\n@mark\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "from pytest import mark\n",
+            'def rebind():\n    global mark\n    mark = None\n\n\n@mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "from pytest import mark\n",
+            'def rebind():\n    globals()["mark"] = None\n\n\n@mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "from tests.helpers import *\n",
+            '@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "",
+            '@pytest.mark.slow\n@pytest.fixture(autouse=True)\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        ("from .pytest import mark\n", '@mark.slow\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
     ],
     ids=[
         "autouse-fixture",
@@ -1583,12 +1639,29 @@ SKIP_OFF = '        pytest.skip("off")\n'
         "metaclass",
         "class-decorator",
         "inside-an-uncollected-class",
+        "assigned-init",
+        "assigned-new",
+        "test-false",
+        "init-subclass-in-a-base",
+        "decorated-base",
+        "rebound-base",
+        "rebound-unittest",
+        "rebound-mark",
+        "mark-declared-global",
+        "mark-stored-through-globals",
+        "star-import-of-another-module",
+        "a-mark-and-a-fixture",
+        "relative-import",
     ],
 )
-def test_a_skip_in_an_added_test_pytest_does_not_collect_is_an_item(
+def test_a_skip_in_an_added_test_pytest_may_not_collect_is_an_item(
     trees: tuple[Path, Path], imports: str, added: str, item: str
 ) -> None:
-    """A test-named fixture, or a test class with a constructor, is not collected, so it can skip existing tests."""
+    """A test pytest may not collect can skip existing tests: a test-named fixture, a class with a constructor.
+
+    So can one whose decorator or base is not certainly harmless, although pytest may collect it
+    (another decorator, ``hookimpl``, an imported base): that is reported too.
+    """
     _edit(trees, "tests/test_grid.py", "import pytest\n", f"import pytest\n{imports}")
     _edit(trees, "tests/test_grid.py", "class TestSplit:", f"{added}\n\nclass TestSplit:")
     assert _items(trees) == [f"skip-added: tests/test_grid.py::{item}"]
@@ -1606,8 +1679,31 @@ def test_a_skip_in_an_added_test_pytest_does_not_collect_is_an_item(
             "class Base:\n    pass\n\n\nclass Left(Base):\n    pass\n\n\nclass Right(Base):\n    pass\n\n\n"
             "class TestNew(Left, Right):\n    def test_off(self):\n" + SKIP_OFF,
         ),
+        ("", 'needs = pytest.mark.filterwarnings("ignore")\n\n\n@needs\ndef test_off():\n    pytest.skip("off")\n'),
+        ("", 'slow = pytest.mark.slow\nslower = slow\n\n\n@slower\ndef test_off():\n    pytest.skip("off")\n'),
+        (
+            "",
+            "class Outer:\n    class Inner:\n        pass\n\n\nclass TestNew(Outer.Inner):\n    def test_off(self):\n"
+            + SKIP_OFF,
+        ),
+        (
+            "",
+            "@pytest.mark.slow\nclass Base:\n    pass\n\n\nclass TestNew(Base):\n    def test_off(self):\n" + SKIP_OFF,
+        ),
+        ("from pytest import *\n", '@mark.slow\ndef test_off():\n    pytest.skip("off")\n'),
     ],
-    ids=["mark", "object-base", "unittest-base", "imported-unittest-base", "plain-bases"],
+    ids=[
+        "mark",
+        "object-base",
+        "unittest-base",
+        "imported-unittest-base",
+        "plain-bases",
+        "assigned-mark",
+        "alias-of-an-assigned-mark",
+        "nested-plain-base",
+        "marked-base",
+        "star-import-of-pytest",
+    ],
 )
 def test_a_skip_in_an_added_collected_test_is_not_an_item(trees: tuple[Path, Path], imports: str, added: str) -> None:
     """A test pytest collects, marked or built on plain bases, may skip itself."""

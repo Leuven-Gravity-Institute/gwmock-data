@@ -81,10 +81,17 @@ Items, by kind:
     fixture, helper or hook, a function nested in another, a method added to an existing test
     class, and anything in a ``conftest.py`` or helper module it adds, module level included. A
     unittest ``TestCase`` with another name is therefore taken for a helper. So is anything pytest
-    may not collect despite its name: a function or class with a decorator other than a
-    ``pytest.mark`` one (a ``test_*`` fixture, even ``autouse``), and a class with an ``__init__`` or
-    ``__new__`` of its own or of a base, or with a metaclass. A base other than ``object``, a class
-    the module defines (judged the same way) or a unittest ``TestCase`` is taken to have one.
+    may not collect despite its name: a function or class with a decorator that is not certainly a
+    ``pytest.mark`` one (a ``test_*`` fixture, even ``autouse``), and a class that binds
+    ``__init__``, ``__new__``, ``__test__`` or ``__init_subclass__`` in its body (by ``def`` or by
+    assignment), passes a metaclass, or has a base that may do any of these. A name is judged by
+    what the module binds it to at its top level: an import, an assignment such as
+    ``needs = pytest.mark.skipif(...)``, or a class; a name bound more than one way, or declared
+    ``global`` anywhere, is judged by every binding, and a module with a star import from anything
+    but pytest or unittest leaves every name in doubt. A base must be ``object``, a unittest
+    ``TestCase`` or a class of the module that passes the same test. So a test on an imported mixin,
+    a non-mark decorator (``hypothesis.given``) or a unittest ``TestCase`` with its own
+    ``__init__`` is taken for a helper, although pytest collects it.
 ``hook-changed: <file>::<function>``
     A pytest hook under the test directories (a function or method named ``pytest_*``, or marked
     with ``hookimpl``) was added, removed or changed, compared by syntax tree: a hook can deselect,
@@ -365,11 +372,14 @@ class _Function:
         self.kind = "function"
         #: Whether it is a pytest hook: named ``pytest_*`` or marked with ``hookimpl``.
         self.hook = False
-        #: Whether pytest still collects it by its name: every decorator is a ``pytest.mark`` one,
-        #: and a class passes no keyword (a metaclass) to its definition. See _collected.
+        #: Whether pytest still collects it by its name: every decorator is certainly a
+        #: ``pytest.mark`` one, and a class passes no keyword (a metaclass) to its definition.
+        #: See _collected.
         self.marked_only = True
-        #: For a class, each base as the dotted names it may stand for. See _plain_class.
-        self.bases: list[list[list[str]]] = []
+        #: For a class, each base as what it may stand for (see _top_level_meanings), and the names
+        #: its body binds. See _plain_class.
+        self.bases: list[list[list[str] | None]] = []
+        self.binds: set[str] = set()
         #: Its syntax tree, without positions, so a changed hook is told from an unchanged one.
         self.tree = ""
 
@@ -555,6 +565,142 @@ def _imported_names(tree: ast.Module) -> dict[str, list[list[str]]]:
                 if value[0] in _ROOTS and wanted and meaning not in names.get(name, []):
                     bind(name, meaning)
                     changed = True
+    return names
+
+
+#: What a name is bound to at the top of a module: see _top_level_names.
+_TopBinding = tuple[str, list[str]] | None
+
+#: Per name the module binds at its top level, each thing it is bound to (see _top_level_names),
+#: and whether a star import from another module than pytest or unittest may bind any name.
+_TopNames = tuple[dict[str, list[_TopBinding]], bool]
+
+
+def _top_import(node: ast.Import | ast.ImportFrom) -> list[tuple[str, _TopBinding]]:
+    """The names an import binds, each with what (see _top_level_names).
+
+    ``*`` stands for any name, bound by a star import of another module than pytest or unittest.
+    """
+    if isinstance(node, ast.Import):
+        pairs: list[tuple[str, _TopBinding]] = []
+        for alias in node.names:
+            first = alias.name.split(".")[0]
+            pairs.append(
+                (alias.asname, ("import", alias.name.split("."))) if alias.asname else (first, ("import", [first]))
+            )
+        return pairs
+    absolute = node.module is not None and not node.level
+    pairs = []
+    for alias in node.names:
+        if alias.name != "*":
+            pairs.append(
+                (
+                    alias.asname or alias.name,
+                    ("import", [*str(node.module).split("."), alias.name]) if absolute else None,
+                )
+            )
+        elif absolute and node.module in _ROOTS:
+            pairs += [(name, ("import", [str(node.module), name])) for name in sorted(_STAR_NAMES)]
+        else:
+            pairs.append(("*", None))
+    return pairs
+
+
+def _top_level_names(tree: ast.Module) -> _TopNames:
+    """Every way the module binds each name at its top level, for judging decorators and bases.
+
+    Each binding is ``("import", dotted name)`` for an import, ``("alias", dotted name)`` for an
+    assignment of a dotted name or of a call to one (``needs = pytest.mark.skipif(...)`` stands for
+    ``pytest.mark.skipif``), ``("class", [name])`` for a class definition, and None for anything
+    else: a ``def``, another value, a target bound by a loop, ``with``, ``except`` or ``match``, a
+    relative import, a name any function declares ``global`` or stores through ``globals()``.
+    Function and class bodies bind nothing else here. A star import of pytest or unittest binds
+    their skip, ``raises``, ``warns`` and ``mark`` names; a star import of anything else may bind
+    any name, which the second value says.
+    """
+    names: dict[str, list[_TopBinding]] = {}
+
+    def bind(name: str, value: _TopBinding) -> None:
+        if value not in names.setdefault(name, []):
+            names[name].append(value)
+
+    pending: list[ast.AST] = list(tree.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            bind(node.name, ("class", [node.name]) if isinstance(node, ast.ClassDef) else None)
+            pending += node.decorator_list  # a ``:=`` there binds at the top level
+        elif isinstance(node, ast.Import | ast.ImportFrom):
+            for name, binding in _top_import(node):
+                bind(name, binding)
+        elif isinstance(node, ast.Assign | ast.AnnAssign) and node.value is not None:
+            dotted = _dotted(node.value.func if isinstance(node.value, ast.Call) else node.value)
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                if isinstance(target, ast.Name):
+                    bind(target.id, ("alias", dotted) if dotted else None)
+                else:
+                    pending.append(target)
+            pending.append(node.value)
+        elif not isinstance(node, ast.Lambda):
+            name, _ = _plain_binding(node)
+            if name:
+                bind(name, None)
+            pending += ast.iter_child_nodes(node)
+    for node in ast.walk(tree):
+        name, in_module = _plain_binding(node)
+        for rebound in [*(node.names if isinstance(node, ast.Global) else []), *([name] if in_module and name else [])]:
+            bind(rebound, None)
+    return names, bool(names.pop("*", None))
+
+
+def _top_level_meanings(parts: list[str], top: _TopNames, seen: frozenset[str] = frozenset()) -> list[list[str] | None]:
+    """Everything the dotted name *parts*, read at the top of the module, may stand for.
+
+    A name the module binds stands for each thing it is bound to (an alias followed in turn, a
+    class as ``["<class>", name, ...]``), one it does not bind for itself as written, and None
+    stands for something not known: a name not dotted, one bound otherwise, or one a star import of
+    another module may bind.
+    """
+    names, unknown_star = top
+    if not parts:
+        return [None]
+    first, rest = parts[0], parts[1:]
+    if first not in names:
+        return [parts, None] if unknown_star else [parts]
+    if first in seen:
+        return [None]
+    meanings: list[list[str] | None] = [None] if unknown_star else []
+    for binding in names[first]:
+        if binding is None:
+            meanings.append(None)
+        elif binding[0] == "alias":
+            meanings += _top_level_meanings([*binding[1], *rest], top, seen | {first})
+        elif binding[0] == "class":
+            meanings.append(["<class>", *binding[1], *rest])
+        else:
+            meanings.append([*binding[1], *rest])
+    return meanings
+
+
+#: Names whose binding in a class body may stop pytest collecting it, or a class built on it.
+_UNCOLLECTED_BY = frozenset({"__init__", "__new__", "__test__", "__init_subclass__"})
+
+
+def _body_names(body: list[ast.stmt]) -> set[str]:
+    """The names a class body binds itself: by ``def``, ``class``, import or any assignment."""
+    names: set[str] = set()
+    pending: list[ast.AST] = list(body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            names.add(node.name)
+        elif isinstance(node, ast.Import | ast.ImportFrom):
+            names |= {name for name, _ in _top_import(node)}
+        elif not isinstance(node, ast.Lambda):
+            name, _ = _plain_binding(node)
+            if name:
+                names.add(name)
+            pending += ast.iter_child_nodes(node)
     return names
 
 
@@ -1179,6 +1325,8 @@ class _TestScan(ast.NodeVisitor):
         # Which calls are pytest.raises or pytest.warns, and the scopes the visit is in, outermost first.
         self._raising = raising or _Raising(ast.Module(body=[], type_ignores=[]))
         self._scopes: list[ast.AST] = [self._raising.module]
+        # What each name the module binds at its top level may stand for: see _top_level_names.
+        self._top_names = _top_level_names(self._raising.module)
 
     def _resolve(self, node: ast.AST) -> list[list[str]]:
         """Every dotted name *node* may stand for.
@@ -1194,18 +1342,14 @@ class _TestScan(ast.NodeVisitor):
             return []
         return _expanded(self._imported, parts)
 
-    def _meanings(self, node: ast.AST) -> list[list[str]]:
-        """The dotted names *node* may stand for: what its first names are bound to, else as written.
-
-        Empty when it is not a dotted name.
-        """
-        names = self._resolve(node)
-        return names[1:] or names
+    def _top_level(self, node: ast.AST) -> list[list[str] | None]:
+        """What *node*, read at the top of the module, may stand for: see _top_level_meanings."""
+        return _top_level_meanings(_dotted(node), self._top_names)
 
     def _is_mark(self, decorator: ast.expr) -> bool:
         """Whether *decorator* is certainly a ``pytest.mark`` one, which leaves a test collected."""
-        meanings = self._meanings(decorator.func if isinstance(decorator, ast.Call) else decorator)
-        return bool(meanings) and all(meaning[:2] == ["pytest", "mark"] for meaning in meanings)
+        meanings = self._top_level(decorator.func if isinstance(decorator, ast.Call) else decorator)
+        return all(meaning is not None and meaning[:2] == ["pytest", "mark"] for meaning in meanings)
 
     def _judged(self, func: ast.AST, names: list[list[str]]) -> list[list[str]]:
         """The meanings of a called name that may judge it unable to fail.
@@ -1280,7 +1424,8 @@ class _TestScan(ast.NodeVisitor):
         if isinstance(node, ast.ClassDef):
             function.kind = "class"
             function.marked_only &= not node.keywords
-            function.bases = [self._meanings(base) for base in node.bases]
+            function.bases = [self._top_level(base) for base in node.bases]
+            function.binds = _body_names(node.body)
         else:
             function.hook = node.name.startswith("pytest_") or any(
                 _dotted(decorator.func if isinstance(decorator, ast.Call) else decorator)[-1:] == ["hookimpl"]
@@ -1698,8 +1843,9 @@ def _collected(name: str, functions: dict[str, _Function]) -> bool:
 
     That is a ``test*`` function or a ``Test*`` class at the top of the module, or inside ``Test*``
     classes; a function nested in a function is never collected. Each must have no decorator but
-    ``pytest.mark`` ones (a fixture is not collected, whatever its name), and each class must be one
-    pytest can instantiate (see _plain_class): it skips a class with a constructor of its own.
+    ones that are certainly ``pytest.mark`` ones (a fixture is not collected, whatever its name),
+    and each class must pass _plain_class: pytest skips a class with a constructor of its own or
+    inherited, or a false ``__test__``.
     """
     parts = name.split(".")
     for depth, part in enumerate(parts, 1):
@@ -1716,23 +1862,30 @@ def _collected(name: str, functions: dict[str, _Function]) -> bool:
 
 
 def _plain_class(key: str, functions: dict[str, _Function], seen: set[str]) -> bool:
-    """Whether the class *key* certainly has neither an ``__init__`` nor a ``__new__`` but ``object``'s.
+    """Whether pytest certainly collects the class *key* as far as its body and bases go.
 
-    pytest does not collect a ``Test*`` class that has one, defined in it or inherited. Its bases
-    must each be ``object``, a unittest ``*TestCase`` (collected as unittest's, constructor and all),
-    or a class at the top of the module that is plain too; any other base may define one.
+    pytest does not collect a ``Test*`` class whose ``__init__`` or ``__new__`` is not
+    ``object``'s, defined in it or inherited, or whose ``__test__`` is false. So the class may bind
+    none of these, nor ``__init_subclass__`` (which can set them on the class built on it), by
+    ``def`` or by assignment. Its bases must each be ``object``, a unittest ``*TestCase`` (collected
+    as unittest's, constructor and all) or a class of the module, defined once, with only
+    ``pytest.mark`` decorators, no metaclass and itself plain; any other base may set them.
     """
-    if f"{key}.__init__" in functions or f"{key}.__new__" in functions:
+    if functions[key].binds & _UNCOLLECTED_BY:
         return False
     seen.add(key)
     for meanings in functions[key].bases:
-        if meanings == [["object"]] or (
-            meanings and all(m[0] == "unittest" and m[-1].endswith("TestCase") for m in meanings)
+        if meanings == [["object"]] or all(
+            meaning is not None and meaning[0] == "unittest" and meaning[-1].endswith("TestCase")
+            for meaning in meanings
         ):
             continue
-        base = ".".join(meanings[0]) if len(meanings) == 1 else ""
+        meaning = meanings[0] if len(meanings) == 1 else None
+        if meaning is None or meaning[0] != "<class>":
+            return False
+        base = ".".join(meaning[1:])
         known = functions.get(base)
-        if known is None or known.kind != "class" or "." in base:
+        if known is None or not known.marked_only:
             return False
         if base not in seen and not _plain_class(base, functions, seen):
             return False
