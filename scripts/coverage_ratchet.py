@@ -5,6 +5,8 @@ lines and of its branches that the tests cover, rounded down to 0.01 %. This scr
 coverage of a pull request's own tests on its own code and compares it with the baseline the pull
 request carries. The check passes only if
 
+* the tests pass: pytest exits with status 0, since the coverage of a failing run says nothing
+  about the code (``update`` likewise refuses to write a baseline from one);
 * every source file's coverage equals its baseline entry: a file whose coverage fell fails, and so
   does one whose coverage rose without the baseline being raised with it, so that the baseline
   records every gain and a later pull request cannot give it back unnoticed;
@@ -20,7 +22,10 @@ The tests are the pull request's own, so a deleted test lowers the coverage it g
 the base branch's pytest settings, coverage settings and plugins (as in ``scripts/base_tests.py``),
 and any coverage data file the pull request carries is removed first. What the check does not guard
 against is test code that tampers with its own measurement: it runs as the same user as this script
-and could, for example, write a coverage report of its own.
+and could, for example, write a coverage report of its own. Nor does it measure code moved out of the
+measured source directories, or code the base branch's coverage settings exclude (``exclude_also``).
+A source file renamed or moved within them is a new file here, held only to the floor; the spec
+check reports one whose baseline entry is lower than that of the file it replaced.
 
 The script uses the standard library only. Configuration, read from the base branch's
 ``pyproject.toml``:
@@ -213,6 +218,8 @@ def check(base: Path, head: Path, work: Path) -> int:
     status, measured = measure(base, head, work)
     print(f"pytest exited with status {status}; {len(measured)} source file(s) measured")
     problems = judge(measured, baseline, base_baseline, config["floor"])
+    if status != 0:
+        problems.insert(0, f"pytest exited with status {status}: the tests must pass for their coverage to count")
     for problem in problems:
         print(f"error: {problem}", file=sys.stderr)
     if problems:
@@ -227,6 +234,9 @@ def update(root: Path) -> int:
     config = load_config(base_tests.read_pyproject(root))
     with tempfile.TemporaryDirectory() as scratch:
         status, measured = measure(root, root, Path(scratch).resolve() / "work")
+    if status != 0:
+        print(f"error: pytest exited with status {status}; not writing {config['baseline']}", file=sys.stderr)
+        return 1
     (root / config["baseline"]).write_text(render_baseline(measured), encoding="utf-8")
     print(f"wrote {config['baseline']} ({len(measured)} file(s); pytest exited with status {status})")
     return 0

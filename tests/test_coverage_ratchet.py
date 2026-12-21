@@ -304,3 +304,28 @@ def test_check_judges_the_baselines_as_they_were_before_the_tests_ran(
         coverage_ratchet.main(["check", "--base", str(base), "--head", str(head), "--work", str(tmp_path / "w")]) == 1
     )
     assert len(calls) == 1
+
+
+def test_check_fails_when_the_tests_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A failing test run fails the check even when its coverage matches the baseline."""
+    base = _checkout(tmp_path / "base", {"src/a.py": _entry(100.0)})
+    head = _checkout(tmp_path / "head", {"src/a.py": _entry(100.0)})
+    _fake_pytest(monkeypatch, {"files": {"src/a.py": _summary(4, 4)}}, status=1)
+    assert (
+        coverage_ratchet.main(["check", "--base", str(base), "--head", str(head), "--work", str(tmp_path / "w")]) == 1
+    )
+    assert "pytest exited with status 1: the tests must pass" in capsys.readouterr().err
+
+
+def test_update_refuses_to_write_a_baseline_from_failing_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Update leaves the baseline as it was when the tests fail."""
+    root = _checkout(tmp_path / "root", {"src/a.py": _entry(1.0)})
+    before = (root / "tests/coverage_baseline.json").read_text()
+    _fake_pytest(monkeypatch, {"files": {"src/a.py": _summary(99, 100, 1, 2)}}, status=1)
+    assert coverage_ratchet.main(["update", "--root", str(root)]) == 1
+    assert (root / "tests/coverage_baseline.json").read_text() == before
+    assert "pytest exited with status 1; not writing" in capsys.readouterr().err

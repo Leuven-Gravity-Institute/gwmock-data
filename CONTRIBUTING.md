@@ -116,8 +116,9 @@ submitting a pull request—this guide will help you get started.
     coverage with its entry in `tests/coverage_baseline.json`. The coverage must equal the entry:
     a file whose coverage fell fails, and a file whose coverage rose needs its entry raised in the
     same pull request, so that the gain is kept. A new source file needs at least 95% line and
-    branch coverage. When the job fails, its log shows the baseline it measured. To write the
-    baseline for your branch:
+    branch coverage. The tests must pass: a run in which any test fails fails the job, whatever
+    its coverage, and `update` will not write a baseline from it. When the job fails, its log
+    shows the baseline it measured. To write the baseline for your branch:
 
     ```shell
     UV_PYTHON=3.13 uv run --no-project python scripts/coverage_ratchet.py update
@@ -136,7 +137,8 @@ submitting a pull request—this guide will help you get started.
     as `assert True`), an added skip or xfail (in an existing test, or in a helper, fixture or module that
     existing tests can reach), an added, changed or removed pytest hook, a loosened tolerance, an added
     `# noqa`, `# type: ignore`, `# pyright: ignore` or `# pragma: no cover` comment (or a rule code
-    added to one), a lowered entry of the coverage baseline, a changed checker setting
+    added to one), a lowered entry of the coverage baseline (including that of a source file
+    renamed or moved, compared with the entry of the file it replaced), a changed checker setting
     (`[tool.pytest]`, `[tool.coverage]`, `[tool.ruff]`, ... in `pyproject.toml`, the pre-commit
     configuration, the workflows; version pins excepted), a changed check script
     (`scripts/spec_check.py`, `scripts/base_tests.py`, `scripts/coverage_ratchet.py`, and the
