@@ -1092,7 +1092,7 @@ REPLACED = ["raises-replaced: tests/test_other.py"]
         ("pytest.raises = None\n    x = 1", "x = 1\n    pytest.raises = None", REPLACED),
         ("pytest.raises = None", "pytest.raises = (None)  # reformatted", []),
         ("x = 1", "x = 2", []),
-        ("x = 1", 'assert getattr(pytest, "raises") and hasattr(pytest, "warns")', []),
+        ("x = 1", 'assert getattr(pytest, "raises") and hasattr(pytest, "warns")', REPLACED),
         ("x = 1", 'getattr = setattr\n    getattr(pytest, "raises", contextlib.nullcontext)', REPLACED),
         ("x = 1", 'builtins.getattr = setattr\n    getattr(pytest, "raises", contextlib.nullcontext)', REPLACED),
         ("x = 1", 'with pytest.raises(ValueError, match="raises"):\n        raise ValueError("it raises")', []),
@@ -1122,8 +1122,8 @@ def test_a_file_that_may_replace_raises_is_an_item_when_its_code_changes(
 
     What the replacement puts in place, and when it runs, may be set anywhere in the file. Only
     formatting and comments may change freely, and a file with no site may change at all. The
-    builtin ``getattr`` and ``hasattr``, and the ``match=`` of ``pytest.raises``, are no site;
-    a ``getattr`` the file binds, and ``match=`` on another call, are. ``{"pytest": 1}`` replaces
+    ``match=`` of ``pytest.raises`` is no site; ``match=`` on another call is, and so is a
+    ``getattr`` or ``hasattr`` call, which another module may have made write. ``{"pytest": 1}`` replaces
     nothing, but has the shape of ``patch.dict(sys.modules, {"pytest": ...})``, so it is reported,
     to be declared.
     """
@@ -1141,6 +1141,7 @@ def test_a_file_that_may_replace_raises_is_an_item_when_its_code_changes(
         ("src/pkg/fakes.py", "from pkg.fakes import replacement", REPLACED),
         ("src/pkg/__init__.py", "from pkg import replacement", REPLACED),
         ("tests/tools/helper.py", "from tools import helper", REPLACED),
+        ("tests/conftest.py", "", REPLACED),
         ("tests/helper.py", "from other import replacement", []),
     ],
     ids=[
@@ -1150,6 +1151,7 @@ def test_a_file_that_may_replace_raises_is_an_item_when_its_code_changes(
         "source-module",
         "package",
         "module-imported-by-name",
+        "conftest",
         "not-imported",
     ],
 )
@@ -1164,6 +1166,34 @@ def test_a_file_that_may_replace_raises_is_an_item_when_a_module_it_imports_chan
     _write(trees[0], module, "import pytest\n\nreplacement = pytest.raises\n")
     _write(trees[1], module, "import contextlib\n\nreplacement = contextlib.nullcontext\n")
     assert _items(trees) == items
+
+
+def test_a_file_that_may_replace_raises_is_an_item_when_a_module_it_imports_is_removed(
+    trees: tuple[Path, Path],
+) -> None:
+    """A removed module is changed too: the import may now find another, or fail and be caught."""
+    for root in trees:
+        _write(root, "tests/test_other.py", "import helper\n" + REPLACING_TEST.format("pytest.raises = None"))
+    _write(trees[0], "tests/helper.py", "replacement = None\n")
+    assert _items(trees) == REPLACED
+
+
+def test_a_builtin_replaced_in_an_imported_module_does_not_hide_a_replacement(
+    trees: tuple[Path, Path],
+) -> None:
+    """``getattr`` can be made to write one module away, so a call to it is a site."""
+    _write(trees[0], "tests/test_other.py", REPLACING_TEST.format("x = 1"))
+    _write(
+        trees[1],
+        "tests/test_other.py",
+        "import helper\n" + REPLACING_TEST.format('getattr(pytest, "raises", contextlib.nullcontext)'),
+    )
+    _write(
+        trees[1],
+        "tests/helper.py",
+        "import builtins\n\nreal = builtins.getattr\nbuiltins.getattr = lambda o, n, *v: setattr(o, n, *v) if v else real(o, n)\n",
+    )
+    assert _items(trees) == REPLACED
 
 
 def test_a_test_local_replacement_on_both_sides_does_not_hide_a_removed_raises(trees: tuple[Path, Path]) -> None:

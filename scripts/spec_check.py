@@ -45,21 +45,22 @@ Items, by kind:
 ``raises-replaced: <file>``
     A test file under the test directories has a place that may replace ``pytest.raises`` or
     ``pytest.warns`` at run time, which reaches every test that runs after it, and is new or has
-    its code changed (not only its formatting or comments), or imports a module under the test or
-    source directories, directly or through others, that is new or changed: what a replacement
-    puts in place, and when it runs, may be set in any of them. A module is matched by its file
-    name (a package by its directory), which can only report more. The places are found by their
-    shape, whatever object they reach the helper through: an assignment to or ``del`` of any
-    attribute named ``raises`` or ``warns`` (``pytest.raises = ...``, ``pt.raises``,
-    ``sys.modules["pytest"].raises``), and ``"pytest"``, ``"raises"``, ``"warns"``,
-    ``"pytest.raises"`` or ``"pytest.warns"`` written as a call's argument, by keyword or not
-    (``setattr``, ``monkeypatch.setattr``, ``mock.patch``, ``importlib.import_module``, under any
-    name; not to the builtin ``getattr`` or ``hasattr``, nor as the ``match=`` of ``raises`` or
-    ``warns``), as a dict key (``patch.dict(sys.modules, {"pytest": ...})``) or as the key of an
+    its code changed (not only its formatting or comments), or a module under the test or source
+    directories that it imports (directly or through others), or a ``conftest.py`` pytest loads
+    for it, is new, changed or removed: what a replacement puts in place, and when it runs, may be
+    set in any of them. A module is matched by its file name (a package by its directory), which
+    can only report more. The places are found by their shape, whatever object they reach the
+    helper through: an assignment to or ``del`` of any attribute named ``raises`` or ``warns``
+    (``pytest.raises = ...``, ``pt.raises``, ``sys.modules["pytest"].raises``), and ``"pytest"``,
+    ``"raises"``, ``"warns"``, ``"pytest.raises"`` or ``"pytest.warns"`` written as a call's
+    argument, by keyword or not (``setattr``, ``monkeypatch.setattr``, ``mock.patch``,
+    ``importlib.import_module``, ``getattr``, under any name; not as the ``match=`` of ``raises``
+    or ``warns``), as a dict key (``patch.dict(sys.modules, {"pytest": ...})``) or as the key of an
     assigned or deleted subscript (``sys.modules["pytest"] = ...``). Being read by shape, it is
-    also reported for code that replaces nothing, such as test data ``{"pytest": 1}``; declare it
-    then. A name built at run time (``"rai" + "ses"``), a module loaded other than by an import
-    statement, and a replacement made outside the test directories, are not seen.
+    also reported for code that replaces nothing, such as ``getattr(pytest, "raises")`` or test
+    data ``{"pytest": 1}``; declare it then. Not seen: a name built at run time (``"rai" +
+    "ses"``), a module loaded other than by an import statement or as a ``conftest.py``, a value
+    read from a file that is not Python, and a replacement made outside the test directories.
 ``cases-removed: <file>::<test>``
     A ``pytest.mark.parametrize`` list of a test (positional or ``argvalues=``) has fewer cases.
 ``skip-added: <file>::<function>``
@@ -764,26 +765,6 @@ def _meanings_in(
 _REPLACED_TEXT = frozenset({"pytest", "raises", "warns", "pytest.raises", "pytest.warns"})
 
 
-#: The builtins that only read an attribute: a call to one, where the file never binds the name, is no site.
-_READERS = frozenset({"getattr", "hasattr"})
-_BUILTINS = frozenset({"builtins", "__builtins__"})
-
-
-def _names(tree: ast.AST) -> set[str]:
-    """Every name, attribute, imported name and string constant written in *tree*."""
-    names = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name):
-            names.add(node.id)
-        elif isinstance(node, ast.Attribute):
-            names.add(node.attr)
-        elif isinstance(node, ast.alias):
-            names.update(node.name.split("."))
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            names.add(node.value)
-    return names
-
-
 def replacement_sites(tree: ast.Module) -> int:
     """How many places in *tree* may replace ``pytest.raises`` or ``pytest.warns`` at run time.
 
@@ -794,19 +775,13 @@ def replacement_sites(tree: ast.Module) -> int:
     as a call's argument (``setattr``, ``monkeypatch.setattr``, ``mock.patch``, ``patch.object``,
     ``import_module``, under any name and passed by keyword or not), as a dict key
     (``patch.dict(sys.modules, {"pytest": ...})``) or as the key of an assigned or deleted
-    subscript (``sys.modules["pytest"] = ...``). Not a site: a call to the builtin ``getattr`` or
-    ``hasattr`` (a name the file binds is no builtin, and neither is any name in a file that
-    names ``builtins``), and the ``match=`` of a call to ``raises`` or ``warns``.
+    subscript (``sys.modules["pytest"] = ...``). A call to ``getattr`` or ``hasattr`` is a site
+    too: another module may have replaced the builtin. Only the ``match=`` of a call to ``raises``
+    or ``warns`` is not.
     """
-    bound = {name for names in _Bindings(tree).sites.values() for name in names}
-    if _BUILTINS & _names(tree):  # the file may change what the builtins do
-        bound |= _READERS
 
     def text(node: ast.AST | None) -> bool:
         return isinstance(node, ast.Constant) and node.value in _REPLACED_TEXT
-
-    def reads(call: ast.Call) -> bool:
-        return isinstance(call.func, ast.Name) and call.func.id in _READERS - bound
 
     count = 0
     for node in ast.walk(tree):
@@ -814,7 +789,7 @@ def replacement_sites(tree: ast.Module) -> int:
             count += node.attr in ("raises", "warns")
         elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store | ast.Del):
             count += text(node.slice)
-        elif isinstance(node, ast.Call) and not reads(node):
+        elif isinstance(node, ast.Call):
             pattern = _dotted(node.func)[-1:] in (["raises"], ["warns"])
             keywords = [k.value for k in node.keywords if not (pattern and k.arg == "match")]
             count += sum(map(text, [*node.args, *keywords]))
@@ -1651,29 +1626,40 @@ def _replacement_items(base: Path, head: Path, tests: list[str], sources: list[s
     """The test files that may replace pytest.raises or pytest.warns and are new or changed.
 
     A file counts as changed when its code does, or that of a module under the test or source
-    directories it imports, directly or through others: what a replacement puts in place, and when
-    it runs, may be set in either. A module is matched by its file name (a package by its
-    directory), so two of the same name are not told apart: that can only report more.
+    directories it imports, directly or through others, or of a ``conftest.py`` pytest loads for
+    it: what a replacement puts in place, and when it runs, may be set in any of them. A module
+    removed counts as changed. A module is matched by its file name (a package by its directory),
+    so two of the same name are not told apart: that can only report more.
     """
-    head_files = _python_files(head, [*tests, *sources])
-    base_files = _python_files(base, [*tests, *sources])
+    searched = [*tests, *sources]
+    head_files, base_files = _python_files(head, searched), _python_files(base, searched)
     trees = {label: _parse(path, label) for label, path in head_files.items()}
     changed = {
         label
         for label, tree in trees.items()
         if label not in base_files or ast.unparse(tree) != ast.unparse(_parse(base_files[label], label))
-    }
+    } | (set(base_files) - set(head_files))  # a module removed is changed too
     modules: dict[str, set[str]] = {}
-    for label in head_files:
+    for label in {*head_files, *base_files}:
         path = PurePosixPath(label)
         modules.setdefault(path.parent.name if path.stem == "__init__" else path.stem, set()).add(label)
     items = set()
     for label in _python_files(head, tests):
         if not replacement_sites(trees[label]):
             continue
-        reached, queue = {label}, [label]
+        # pytest loads the conftest.py of the file's directory and of each one above it.
+        folders = PurePosixPath(label).parents
+        reached = {label} | {
+            other
+            for other in trees
+            if PurePosixPath(other).name == "conftest.py" and PurePosixPath(other).parent in folders
+        }
+        queue = list(reached)
         while queue:
-            for name in _imported_modules(trees[queue.pop()]):
+            current = queue.pop()
+            if current not in trees:
+                continue  # removed in the head: changed, with nothing more to follow
+            for name in _imported_modules(trees[current]):
                 for module in modules.get(name, set()) - reached:
                     reached.add(module)
                     queue.append(module)
