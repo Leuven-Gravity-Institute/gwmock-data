@@ -510,6 +510,71 @@ def test_a_tolerance_dropped_from_a_kept_call_beside_an_added_one_is_an_item(tre
     assert _two_calls(trees, base, head) == ["tolerance-loosened: tests/test_two.py::test_two atol"]
 
 
+def _added_keyword(trees: tuple[Path, Path], base: str, head: str) -> list[str]:
+    """The items of a test whose body *base* becomes *head*, with numpy and pytest imported."""
+    for root, body in zip(trees, (base, head), strict=True):
+        _write(
+            root,
+            "tests/test_two.py",
+            "import numpy as np\nimport pytest\n\n\ndef test_two(x, y, opts, close, TOL):\n" + body,
+        )
+    return _items(trees)
+
+
+@pytest.mark.parametrize(
+    ("base", "head", "keys"),
+    [
+        ("np.allclose(x, y, atol=0.0)", "np.allclose(x, y, atol=0.0, rtol=1e-3)", ["rtol"]),
+        ("np.testing.assert_allclose(x, y)", "np.testing.assert_allclose(x, y, atol=1e-12)", ["atol"]),
+        ("x == pytest.approx(y)", "x == pytest.approx(y, abs=1e-3)", ["abs"]),
+        ("np.allclose(x, y)", "np.allclose(x, y, rtol=TOL)", ["rtol"]),
+        ("close(x, y)", "close(x, y, atol=1e-9)", ["atol"]),
+        ("np.allclose(x, y)", "np.allclose(x, y + 0, rtol=1e-3)", ["rtol"]),
+        ("np.allclose(x, y)", "np.allclose(x, y, **opts)", ["atol", "rtol"]),
+    ],
+    ids=["beside-another", "assert-allclose", "approx-abs", "not-a-number", "unknown-function", "edited", "mapping"],
+)
+def test_a_tolerance_added_to_a_kept_call_is_compared_with_the_default(
+    trees: tuple[Path, Path], base: str, head: str, keys: list[str]
+) -> None:
+    """A tolerance a call gains replaces the function's default, and is an item when looser."""
+    items = _added_keyword(trees, f"    assert {base}\n", f"    assert {head}\n")
+    assert items == [f"tolerance-loosened: tests/test_two.py::test_two {key}" for key in keys]
+
+
+def test_a_tolerance_added_to_one_of_two_identical_calls_is_an_item(trees: tuple[Path, Path]) -> None:
+    """A copy of a call that gains the tolerance the other copy has is still compared with the default."""
+    base = "    assert np.allclose(x, y, rtol=1e-3)\n    assert np.allclose(x, y)\n"
+    head = "    assert np.allclose(x, y, rtol=1e-3)\n    assert np.allclose(x, y, rtol=1e-3)\n"
+    assert _added_keyword(trees, base, head) == ["tolerance-loosened: tests/test_two.py::test_two rtol"]
+
+
+@pytest.mark.parametrize(
+    ("base", "head"),
+    [
+        ("np.allclose(x, y, atol=0.0)", "np.allclose(x, y, atol=0.0, rtol=1e-9)"),
+        ("np.allclose(x, y)", "np.allclose(x, y, rtol=1e-5)"),
+        ("np.testing.assert_allclose(x, y)", "np.testing.assert_allclose(x, y, atol=0)"),
+        ("x == pytest.approx(y)", "x == pytest.approx(y, rel=1e-9)"),
+        ("np.allclose(x, y)", "np.allclose(x, y + 0)"),
+        ("np.allclose(x, y, **opts)", "np.allclose(x, y, **opts)"),
+    ],
+    ids=["stricter", "the-default", "assert-allclose-zero", "approx-rel", "edited-without", "mapping-kept"],
+)
+def test_a_tolerance_added_no_looser_than_the_default_is_not_an_item(
+    trees: tuple[Path, Path], base: str, head: str
+) -> None:
+    """A tolerance a call gains that is no looser than the default it replaces is not an item."""
+    assert _added_keyword(trees, f"    assert {base}\n", f"    assert {head}\n") == []
+
+
+def test_an_added_assertion_with_a_tolerance_is_not_an_item(trees: tuple[Path, Path]) -> None:
+    """A new call's tolerance replaces nothing, beside a call that keeps passing none."""
+    base = "    assert np.allclose(x, y)\n"
+    head = "    assert np.allclose(x, y)\n    assert np.allclose(x, 3, rtol=1e-2)\n"
+    assert _added_keyword(trees, base, head) == []
+
+
 def test_a_removed_assertion_in_a_helper_is_an_item(trees: tuple[Path, Path]) -> None:
     """A removed assertion in a helper is an item."""
     _edit(trees, "tests/test_grid.py", "    assert np.allclose(a, b, rtol=0.0, atol=1e-12)\n", "    pass\n")

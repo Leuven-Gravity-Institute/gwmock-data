@@ -184,6 +184,14 @@ submitting a pull request—this guide will help you get started.
     tolerance change as well as the removal (here: "spin is now compared at rtol=1e-2 instead of
     1e-8, because ...").
 
+    A call that passes no tolerance falls back to its function's default, so one that gains a
+    tolerance (`np.allclose(x, y)` becoming `np.allclose(x, y, rtol=1e-3)`) is compared with that
+    default: `rtol=1e-5` and `atol=1e-8` for numpy's `allclose` and `isclose`, `rtol=1e-7` and
+    `atol=0` for `numpy.testing.assert_allclose`, and `rel=1e-6` and `abs=1e-12` for
+    `pytest.approx`. For any other function the check does not know the default, so every
+    tolerance it gains is reported, as is a `**mapping` added in its place; declare it, giving
+    the default it replaces, when it is no looser.
+
     To see the items of your branch before you push, with `main` merged into it:
 
     ```shell
