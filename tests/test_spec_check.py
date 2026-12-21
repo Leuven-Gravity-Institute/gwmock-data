@@ -1682,6 +1682,31 @@ SKIP_OFF = '        pytest.skip("off")\n'
             "test_off",
         ),
         ("", 'needs = needs.mark\n\n\n@needs\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        (
+            "",
+            "class TestNew:\n    def test_off(self):\n"
+            + SKIP_OFF
+            + '\n\nsetattr(TestNew, "__init__", lambda self: None)\n',
+            "TestNew.test_off",
+        ),
+        ("", 'eval("1")\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        (
+            "",
+            'class Holder:\n    x = 1\n\n\ndelattr(Holder, "x")\n\n\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        ("", 'vars()["x"] = 1\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        ("", '__import__("os")\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        (
+            "import importlib\n",
+            'importlib.import_module("os")\n\n\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import sys\nfrom pytest import mark\n",
+            'sys.modules[__name__].mark = pytest.fixture(autouse=True)\n\n\n@mark\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
     ],
     ids=[
         "autouse-fixture",
@@ -1725,6 +1750,13 @@ SKIP_OFF = '        pytest.skip("off")\n'
         "mark-rebound-by-a-tuple-target",
         "mark-rebound-by-a-walrus",
         "binding-cycle",
+        "setattr-on-a-class",
+        "eval",
+        "delattr",
+        "vars",
+        "dunder-import",
+        "import-module",
+        "module-changed-through-sys-modules",
     ],
 )
 def test_a_skip_in_an_added_test_pytest_may_not_collect_is_an_item(
