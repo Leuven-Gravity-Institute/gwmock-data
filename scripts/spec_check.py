@@ -80,7 +80,11 @@ Items, by kind:
     level of a test module it adds. Anything else it adds can skip existing tests and is an item: a
     fixture, helper or hook, a function nested in another, a method added to an existing test
     class, and anything in a ``conftest.py`` or helper module it adds, module level included. A
-    unittest ``TestCase`` with another name is therefore taken for a helper.
+    unittest ``TestCase`` with another name is therefore taken for a helper. So is anything pytest
+    may not collect despite its name: a function or class with a decorator other than a
+    ``pytest.mark`` one (a ``test_*`` fixture, even ``autouse``), and a class with an ``__init__`` or
+    ``__new__`` of its own or of a base, or with a metaclass. A base other than ``object``, a class
+    the module defines (judged the same way) or a unittest ``TestCase`` is taken to have one.
 ``hook-changed: <file>::<function>``
     A pytest hook under the test directories (a function or method named ``pytest_*``, or marked
     with ``hookimpl``) was added, removed or changed, compared by syntax tree: a hook can deselect,
@@ -361,6 +365,11 @@ class _Function:
         self.kind = "function"
         #: Whether it is a pytest hook: named ``pytest_*`` or marked with ``hookimpl``.
         self.hook = False
+        #: Whether pytest still collects it by its name: every decorator is a ``pytest.mark`` one,
+        #: and a class passes no keyword (a metaclass) to its definition. See _collected.
+        self.marked_only = True
+        #: For a class, each base as the dotted names it may stand for. See _plain_class.
+        self.bases: list[list[list[str]]] = []
         #: Its syntax tree, without positions, so a changed hook is told from an unchanged one.
         self.tree = ""
 
@@ -1185,6 +1194,19 @@ class _TestScan(ast.NodeVisitor):
             return []
         return _expanded(self._imported, parts)
 
+    def _meanings(self, node: ast.AST) -> list[list[str]]:
+        """The dotted names *node* may stand for: what its first names are bound to, else as written.
+
+        Empty when it is not a dotted name.
+        """
+        names = self._resolve(node)
+        return names[1:] or names
+
+    def _is_mark(self, decorator: ast.expr) -> bool:
+        """Whether *decorator* is certainly a ``pytest.mark`` one, which leaves a test collected."""
+        meanings = self._meanings(decorator.func if isinstance(decorator, ast.Call) else decorator)
+        return bool(meanings) and all(meaning[:2] == ["pytest", "mark"] for meaning in meanings)
+
     def _judged(self, func: ast.AST, names: list[list[str]]) -> list[list[str]]:
         """The meanings of a called name that may judge it unable to fail.
 
@@ -1254,8 +1276,11 @@ class _TestScan(ast.NodeVisitor):
         self._scope(node, node.name)
         function = self.functions.setdefault(".".join(self._stack), _Function())
         function.tree = ast.dump(node)
+        function.marked_only = all(self._is_mark(decorator) for decorator in node.decorator_list)
         if isinstance(node, ast.ClassDef):
             function.kind = "class"
+            function.marked_only &= not node.keywords
+            function.bases = [self._meanings(base) for base in node.bases]
         else:
             function.hook = node.name.startswith("pytest_") or any(
                 _dotted(decorator.func if isinstance(decorator, ast.Call) else decorator)[-1:] == ["hookimpl"]
@@ -1669,17 +1694,47 @@ def _is_test_module(label: str) -> bool:
 
 
 def _collected(name: str, functions: dict[str, _Function]) -> bool:
-    """Whether pytest collects *name* as a test or test class, by its default names.
+    """Whether pytest certainly collects *name* as a test or test class.
 
     That is a ``test*`` function or a ``Test*`` class at the top of the module, or inside ``Test*``
-    classes; a function nested in a function is never collected.
+    classes; a function nested in a function is never collected. Each must have no decorator but
+    ``pytest.mark`` ones (a fixture is not collected, whatever its name), and each class must be one
+    pytest can instantiate (see _plain_class): it skips a class with a constructor of its own.
     """
     parts = name.split(".")
     for depth, part in enumerate(parts, 1):
-        if functions[".".join(parts[:depth])].kind == "class":
-            if not part.startswith("Test"):
+        key = ".".join(parts[:depth])
+        function = functions[key]
+        if not function.marked_only:
+            return False
+        if function.kind == "class":
+            if not part.startswith("Test") or not _plain_class(key, functions, set()):
                 return False
         elif not part.startswith("test") or depth < len(parts):
+            return False
+    return True
+
+
+def _plain_class(key: str, functions: dict[str, _Function], seen: set[str]) -> bool:
+    """Whether the class *key* certainly has neither an ``__init__`` nor a ``__new__`` but ``object``'s.
+
+    pytest does not collect a ``Test*`` class that has one, defined in it or inherited. Its bases
+    must each be ``object``, a unittest ``*TestCase`` (collected as unittest's, constructor and all),
+    or a class at the top of the module that is plain too; any other base may define one.
+    """
+    if f"{key}.__init__" in functions or f"{key}.__new__" in functions:
+        return False
+    seen.add(key)
+    for meanings in functions[key].bases:
+        if meanings == [["object"]] or (
+            meanings and all(m[0] == "unittest" and m[-1].endswith("TestCase") for m in meanings)
+        ):
+            continue
+        base = ".".join(meanings[0]) if len(meanings) == 1 else ""
+        known = functions.get(base)
+        if known is None or known.kind != "class" or "." in base:
+            return False
+        if base not in seen and not _plain_class(base, functions, seen):
             return False
     return True
 

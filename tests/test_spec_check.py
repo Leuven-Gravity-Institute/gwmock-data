@@ -1520,6 +1520,100 @@ def test_a_skip_in_an_added_test_class_is_not_an_item(trees: tuple[Path, Path]) 
     assert _items(trees) == []
 
 
+SKIP_OFF = '        pytest.skip("off")\n'
+
+
+@pytest.mark.parametrize(
+    ("imports", "added", "item"),
+    [
+        ("", '@pytest.fixture(autouse=True)\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        ("", '@pytest.fixture\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        ("from pytest import fixture as fx\n", '@fx\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        ("", 'def wrap(f):\n    return f\n\n\n@wrap\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        ("", '@pytest.hookimpl\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        (
+            "",
+            "class TestNew:\n    def __init__(self):\n        pass\n\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "",
+            "class TestNew:\n    def __new__(cls):\n        return object.__new__(cls)\n\n"
+            "    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "",
+            "class Base:\n    def __init__(self):\n        pass\n\n\nclass Middle(Base):\n    pass\n\n\n"
+            "class TestNew(Middle):\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "from tests.helpers import Base\n",
+            "class TestNew(Base):\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        ("", "class TestNew(make_base()):\n    def test_off(self):\n" + SKIP_OFF, "TestNew.test_off"),
+        ("", "class TestNew(metaclass=type):\n    def test_off(self):\n" + SKIP_OFF, "TestNew.test_off"),
+        (
+            "import dataclasses\n",
+            "@dataclasses.dataclass\nclass TestNew:\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "",
+            "class TestOuter:\n    def __init__(self):\n        pass\n\n    class TestInner:\n"
+            "        def test_off(self):\n    " + SKIP_OFF,
+            "TestOuter.TestInner.test_off",
+        ),
+    ],
+    ids=[
+        "autouse-fixture",
+        "fixture",
+        "aliased-fixture",
+        "other-decorator",
+        "hookimpl",
+        "own-init",
+        "own-new",
+        "inherited-init",
+        "imported-base",
+        "computed-base",
+        "metaclass",
+        "class-decorator",
+        "inside-an-uncollected-class",
+    ],
+)
+def test_a_skip_in_an_added_test_pytest_does_not_collect_is_an_item(
+    trees: tuple[Path, Path], imports: str, added: str, item: str
+) -> None:
+    """A test-named fixture, or a test class with a constructor, is not collected, so it can skip existing tests."""
+    _edit(trees, "tests/test_grid.py", "import pytest\n", f"import pytest\n{imports}")
+    _edit(trees, "tests/test_grid.py", "class TestSplit:", f"{added}\n\nclass TestSplit:")
+    assert _items(trees) == [f"skip-added: tests/test_grid.py::{item}"]
+
+
+@pytest.mark.parametrize(
+    ("imports", "added"),
+    [
+        ("from pytest import mark\n", '@mark.slow\ndef test_off():\n    pytest.skip("off")\n'),
+        ("", "class TestNew(object):\n    def test_off(self):\n" + SKIP_OFF),
+        ("import unittest\n", "class TestNew(unittest.TestCase):\n    def test_off(self):\n" + SKIP_OFF),
+        ("from unittest import TestCase\n", "class TestNew(TestCase):\n    def test_off(self):\n" + SKIP_OFF),
+        (
+            "",
+            "class Base:\n    pass\n\n\nclass Left(Base):\n    pass\n\n\nclass Right(Base):\n    pass\n\n\n"
+            "class TestNew(Left, Right):\n    def test_off(self):\n" + SKIP_OFF,
+        ),
+    ],
+    ids=["mark", "object-base", "unittest-base", "imported-unittest-base", "plain-bases"],
+)
+def test_a_skip_in_an_added_collected_test_is_not_an_item(trees: tuple[Path, Path], imports: str, added: str) -> None:
+    """A test pytest collects, marked or built on plain bases, may skip itself."""
+    _edit(trees, "tests/test_grid.py", "import pytest\n", f"import pytest\n{imports}")
+    _edit(trees, "tests/test_grid.py", "class TestSplit:", f"{added}\n\nclass TestSplit:")
+    assert _items(trees) == []
+
+
 def test_a_module_level_skip_is_an_item(trees: tuple[Path, Path]) -> None:
     """A module level skip is an item."""
     _edit(
