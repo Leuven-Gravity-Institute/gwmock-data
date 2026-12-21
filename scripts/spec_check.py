@@ -100,9 +100,10 @@ Items, by kind:
     A source file was renamed or moved, and the new file's baseline entry is lower than the old
     file's. The ratchet holds a file the base branch's baseline does not have only to the floor, so
     a rename would otherwise lower it unnoticed. A removed file and an added one count as a rename
-    when at least half their lines match (as for git's rename detection), each paired at most once,
-    most similar first. A file split into several, none of them half like the old one, is not
-    followed.
+    when at least half the non-blank lines of the longer of the two appear in the other, in any
+    order (git's rename threshold), each paired at most once, most similar first. A file split into
+    several, none of them half the old one, or merged into one more than twice its size, is not
+    followed. Only files inside the checkouts are read.
 ``checker-changed: <file>``
     A check script named by ``checkers`` (this script, the coverage ratchet, ...), or a module
     beside it that it imports (followed in turn, with the packages it is in; a package shadows a
@@ -1456,19 +1457,20 @@ _RENAME_SIMILARITY = 0.5
 def _renames(base: Path, head: Path, removed: list[str], added: list[str]) -> list[tuple[str, str]]:
     """The removed files of *base* paired with the added files of *head* they were renamed to.
 
-    A pair counts when at least half their lines match; each file is paired at most once, the most
-    similar pairs first (a tie goes to the names that sort first).
+    A pair counts when at least half the non-blank lines of the longer file appear in the other, in
+    any order; each file is paired at most once, the most similar pairs first (a tie goes to the
+    names that sort first). Only files inside their checkout are read: a name in a baseline may not
+    lead out of it.
     """
-    old = {name: _lines(base / name) for name in removed if (base / name).is_file()}
-    new = {name: _lines(head / name) for name in added}
+    old = {name: lines for name in removed if (lines := _lines(base, name)) is not None}
+    new = {name: lines for name in added if (lines := _lines(head, name)) is not None}
     scored = []
     for before, a in old.items():
         for after, b in new.items():
-            matcher = difflib.SequenceMatcher(None, a, b, autojunk=False)
-            if matcher.real_quick_ratio() >= _RENAME_SIMILARITY and matcher.quick_ratio() >= _RENAME_SIMILARITY:
-                ratio = matcher.ratio()
-                if ratio >= _RENAME_SIMILARITY:
-                    scored.append((-ratio, before, after))
+            longer = max(a.total(), b.total())
+            similarity = (a & b).total() / longer if longer else 1.0
+            if similarity >= _RENAME_SIMILARITY:
+                scored.append((-similarity, before, after))
     pairs, used = [], set()
     for _, before, after in sorted(scored):
         if before not in used and after not in used:
@@ -1477,8 +1479,18 @@ def _renames(base: Path, head: Path, removed: list[str], added: list[str]) -> li
     return pairs
 
 
-def _lines(path: Path) -> list[str]:
-    return path.read_text(encoding="utf-8", errors="replace").splitlines()
+def _lines(root: Path, name: str) -> Counter[str] | None:
+    """The non-blank lines of the file *name* in *root*, counted; None if it is not a file inside *root*."""
+    path = root / name
+    try:
+        inside = path.resolve().is_relative_to(root.resolve()) and path.is_file()
+    except OSError:
+        return None
+    if not inside:
+        return None
+    return Counter(
+        line.strip() for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()
+    )
 
 
 def _lowered(before: object, after: object) -> bool:

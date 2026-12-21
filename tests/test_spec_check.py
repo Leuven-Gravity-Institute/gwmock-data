@@ -1423,6 +1423,48 @@ def test_a_rename_is_paired_with_the_most_similar_new_file(
     assert _renamed(trees, MODULE.replace("VALUE_3 = 3", "VALUE_3 = 33"), 95.0, copied) == items
 
 
+def test_a_renamed_file_whose_lines_were_reordered_is_followed(trees: tuple[Path, Path]) -> None:
+    """Lines are matched in any order, so moving code around inside a renamed file keeps the pairing."""
+    reordered = "".join(reversed(MODULE.splitlines(keepends=True)))
+    assert _renamed(trees, reordered, 95.0) == ["coverage-lowered: src/pkg/old.py -> src/pkg/new.py"]
+
+
+@pytest.mark.parametrize(
+    "new_text",
+    [
+        "".join(MODULE.splitlines(keepends=True)[:8]),
+        MODULE + "".join(f"OTHER_{i} = {i}\n" for i in range(25)),
+    ],
+    ids=["part-split-off", "merged-into-a-larger-file"],
+)
+def test_a_file_sharing_less_than_half_the_longer_one_is_not_a_rename(trees: tuple[Path, Path], new_text: str) -> None:
+    """Half the non-blank lines of the longer file must appear in the other: blank lines do not count."""
+    assert _renamed(trees, new_text, 95.0) == []
+
+
+def test_blank_lines_do_not_make_unrelated_files_a_rename(tmp_path: Path) -> None:
+    """Two unrelated files spaced out with blank lines share no line that counts."""
+    base, head = tmp_path / "base", tmp_path / "head"
+    _write(base, "src/old.py", "\n\n\n".join(f"VALUE_{i} = {i}" for i in range(20)))
+    _write(head, "src/new.py", "\n\n\n".join(f"OTHER_{i} = {i}" for i in range(20)))
+    assert spec_check._renames(base, head, ["src/old.py"], ["src/new.py"]) == []
+
+
+@pytest.mark.parametrize("name", ["../outside.py", "OUTSIDE"], ids=["relative", "absolute"])
+def test_a_baseline_name_outside_the_checkout_is_not_read(trees: tuple[Path, Path], name: str) -> None:
+    """A name in the pull request's baseline cannot make the check read a file outside the checkout."""
+    base, head = trees
+    outside = head.parent / "outside.py"
+    outside.write_text(MODULE)
+    name = str(outside) if name == "OUTSIDE" else name
+    for root in trees:
+        _write(root, "pyproject.toml", PYPROJECT + RATCHET)
+    _write(base, "src/pkg/old.py", MODULE)
+    _write(base, "tests/coverage_baseline.json", json.dumps({"src/pkg/old.py": {"branches": 100.0, "lines": 97.5}}))
+    _write(head, "tests/coverage_baseline.json", json.dumps({name: {"branches": 100.0, "lines": 95.0}}))
+    assert spec_check.find_items(base, head, spec_check.load_config(tomllib.loads(PYPROJECT + RATCHET))) == []
+
+
 def test_a_changed_ratchet_setting_is_an_item(trees: tuple[Path, Path]) -> None:
     """The ratchet's floor is a checker setting."""
     base, head = trees
