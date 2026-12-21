@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import json
 import re
@@ -988,6 +989,8 @@ RAISES_TEST = "def test_r(f):\n    with raises(ValueError):\n        f()\n"
         ("", RAISES_TEST.replace("(f):\n", "(f):\n    from .helpers import raises\n")),
         ('globals()["raises"] = contextlib.nullcontext', RAISES_TEST),
         ("def setup():\n    global raises\n    raises = contextlib.nullcontext", RAISES_TEST),
+        ("def setup():\n    global raises\n    [raises := contextlib.nullcontext for _ in range(1)]", RAISES_TEST),
+        ("x: (raises := contextlib.nullcontext) = pytest.raises", RAISES_TEST),
         (
             "",
             RAISES_TEST.replace(
@@ -1012,6 +1015,8 @@ RAISES_TEST = "def test_r(f):\n    with raises(ValueError):\n        f()\n"
         "local-relative-import",
         "globals",
         "global-in-function",
+        "walrus-in-comprehension-global",
+        "walrus-in-annotation",
         "nonlocal-two-scopes-out",
     ],
 )
@@ -1140,11 +1145,12 @@ def test_a_file_that_may_replace_raises_is_an_item_when_its_code_changes(
         ("tests/helper.py", "from helper import replacement", REPLACED),
         ("tests/tools/helper.py", "from tools.helper import replacement", REPLACED),
         ("tests/helper.py", "from relay import replacement", REPLACED),
-        ("src/pkg/fakes.py", "from pkg.fakes import replacement", REPLACED),
-        ("src/pkg/__init__.py", "from pkg import replacement", REPLACED),
+        ("src/pkg/fakes.py", "from pkg.fakes import replacement", []),
+        ("src/pkg/__init__.py", "from pkg import replacement", []),
         ("tests/tools/helper.py", "from tools import helper", REPLACED),
         ("tests/conftest.py", "", REPLACED),
         ("conftest.py", "", REPLACED),
+        ("tests/__init__.py", "from . import replacement", REPLACED),
         ("tests/helper.py", "from other import replacement", []),
     ],
     ids=[
@@ -1156,13 +1162,18 @@ def test_a_file_that_may_replace_raises_is_an_item_when_its_code_changes(
         "module-imported-by-name",
         "conftest",
         "root-conftest",
+        "relative-package",
         "not-imported",
     ],
 )
 def test_a_file_that_may_replace_raises_is_an_item_when_a_module_it_imports_changes(
     trees: tuple[Path, Path], module: str, imports: str, items: list[str]
 ) -> None:
-    """What the replacement puts in place may come from a module it imports, at any remove."""
+    """What the replacement puts in place may come from a module it imports, at any remove.
+
+    Only modules under the test directories are followed: an item needs a pull request that changes
+    no code, which a change to a source module could never be.
+    """
     for root in trees:
         _write(root, "tests/relay.py", "from helper import replacement\n")
         _write(root, "tests/other.py", "replacement = None\n")
@@ -1187,6 +1198,26 @@ def test_a_file_that_may_replace_raises_is_an_item_when_a_module_it_imports_is_r
     assert _items(trees) == REPLACED
 
 
+def test_a_conftest_above_a_test_directory_is_followed(tmp_path: Path) -> None:
+    """Pytest loads ``checks/conftest.py`` for ``checks/unit``, though only the latter is a test directory."""
+    roots = tmp_path / "base", tmp_path / "head"
+    for root, value in zip(roots, ("1", "2"), strict=True):
+        _write(root, "checks/unit/test_r.py", REPLACING_TEST.format("pytest.raises = replacement"))
+        _write(root, "checks/conftest.py", f"replacement = {value}\n")
+    assert spec_check._replacement_items(*roots, ["checks/unit"]) == {"raises-replaced: checks/unit/test_r.py"}
+
+
+def test_a_conftest_above_a_test_directory_linked_outside_the_checkout_is_refused(tmp_path: Path) -> None:
+    """raises-replaced reads it, so it is held to the same rule as every other file the check reads."""
+    outside = tmp_path / "outside.py"
+    outside.write_text("x = 1\n")
+    root = tmp_path / "head"
+    _write(root, "tests/test_r.py", "def test_r():\n    pass\n")
+    (root / "conftest.py").symlink_to(outside)
+    with pytest.raises(spec_check.UsageError, match=r"conftest\.py is a link to outside the checkout"):
+        spec_check.refuse_outside_links(root, spec_check.load_config({}))
+
+
 def test_a_builtin_replaced_in_an_imported_module_does_not_hide_a_replacement(
     trees: tuple[Path, Path],
 ) -> None:
@@ -1203,6 +1234,48 @@ def test_a_builtin_replaced_in_an_imported_module_does_not_hide_a_replacement(
         "import builtins\n\nreal = builtins.getattr\nbuiltins.getattr = lambda o, n, *v: setattr(o, n, *v) if v else real(o, n)\n",
     )
     assert _items(trees) == REPLACED
+
+
+GLOBAL_READ = (
+    "    raises = contextlib.nullcontext\n\n    def check():\n        global raises\n        {}\n\n    check()\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "call"),
+    [
+        (GLOBAL_READ, "with raises(ValueError):\n            f()"),
+        ("    {}\n", "with next(pytest.raises(ValueError) for pytest.state in [0]):\n        f()"),
+        ("    {}\n", "with next(raises for raises in [raises(ValueError)]):\n        f()"),
+        ("    {}\n", "with (lambda raises=raises(ValueError): raises)():\n        f()"),
+    ],
+    ids=["global-read", "comprehension-attribute-target", "first-iterable", "lambda-default"],
+)
+def test_a_raises_read_where_python_reads_it_is_an_item_when_removed(
+    trees: tuple[Path, Path], body: str, call: str
+) -> None:
+    """A name is read in the scope Python reads it in, so the genuine helper there keeps counting.
+
+    ``global raises`` reads the module's, over an enclosing alias; a comprehension's attribute
+    target stores nothing under its receiver's name; a comprehension's first iterable and a lambda's
+    defaults run in the scope around them.
+    """
+    imports = "import contextlib\n\nimport pytest\nfrom pytest import raises\n\n\ndef test_r(f):\n"
+    _write(trees[0], "tests/test_r.py", imports + body.format(call))
+    _write(trees[1], "tests/test_r.py", imports + body.format("f()"))
+    key = "test_r.check" if body is GLOBAL_READ else "test_r"
+    assert [item for item in _items(trees) if item.startswith("assert-removed")] == [
+        f"assert-removed: tests/test_r.py::{key}"
+    ]
+
+
+def test_the_same_alias_bound_twice_is_one_binding() -> None:
+    """A duplicated alias adds no meaning, so a chain of n of them stays one meaning, not 2 ** n."""
+    chain = "".join(f"a{n + 1} = a{n}\na{n + 1} = a{n}\n" for n in range(8))
+    module = ast.parse(f"import pytest\na0 = pytest.raises\n{chain}")
+    bindings = spec_check._Bindings(module)
+    assert [len(bindings.sites[id(module)][f"a{n + 1}"]) for n in range(8)] == [1] * 8
+    assert spec_check._meanings_in("a8", (module,), bindings) == [["pytest", "raises"]]
 
 
 def test_a_test_local_replacement_on_both_sides_does_not_hide_a_removed_raises(trees: tuple[Path, Path]) -> None:

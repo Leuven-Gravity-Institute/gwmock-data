@@ -45,9 +45,10 @@ Items, by kind:
 ``raises-replaced: <file>``
     A test file under the test directories has a place that may replace ``pytest.raises`` or
     ``pytest.warns`` at run time, which reaches every test that runs after it, and is new or has
-    its code changed (not only its formatting or comments), or a module under the test or source
-    directories that it imports (directly or through others), or a ``conftest.py`` pytest loads
-    for it, is new, changed or removed: what a replacement puts in place, and when it runs, may be
+    its code changed (not only its formatting or comments), or a module under the test directories
+    that it imports (directly or through others, relative imports and their packages included), or
+    a ``conftest.py`` pytest loads for it (in its directory or any above, up to the repository
+    root), is new, changed or removed: what a replacement puts in place, and when it runs, may be
     set in any of them. A module is matched by its file name (a package by its directory), which
     can only report more. The places are found by their shape, whatever object they reach the
     helper through: an assignment to or ``del`` of any attribute named ``raises`` or ``warns``
@@ -55,14 +56,16 @@ Items, by kind:
     ``"raises"``, ``"warns"``, ``"pytest.raises"`` or ``"pytest.warns"`` written as a call's
     argument, by keyword or not (``setattr``, ``monkeypatch.setattr``, ``mock.patch``,
     ``importlib.import_module``, ``getattr``, under any name; not as the ``match=`` of ``raises``
-    or ``warns``) or as a keyword's name (``pytest.__dict__.update(raises=...)``), as a dict key (``patch.dict(sys.modules, {"pytest": ...})``) or as the key of an
-    assigned or deleted subscript (``sys.modules["pytest"] = ...``). Being read by shape, it is
-    also reported for code that replaces nothing, such as ``getattr(pytest, "raises")`` or test
-    data ``{"pytest": 1}``; declare it then. Not seen: a name built at run time (``"rai" +
-    "ses"``), held in a variable (``setattr(pytest, name, ...)``) or passed by unpacking
-    (``setattr(pytest, *spec)``), a module loaded other than by an import statement or as a
-    ``conftest.py``, a value read from a file that is not Python, and a replacement made outside
-    the test directories.
+    or ``warns``) or as a keyword's name (``pytest.__dict__.update(raises=...)``), as a dict key
+    (``patch.dict(sys.modules, {"pytest": ...})``) or as the key of an assigned or deleted
+    subscript (``sys.modules["pytest"] = ...``). Being read by shape, it is also reported for code
+    that replaces nothing, such as ``getattr(pytest, "raises")``, a keyword argument
+    ``check(raises=True)`` or test data ``{"pytest": 1}``; declare it then. Not seen: a name built
+    at run time (``"rai" + "ses"``), held in a variable (``setattr(pytest, name, ...)``) or passed
+    by unpacking (``setattr(pytest, *spec)``), a module loaded other than by an import statement or
+    as a ``conftest.py``, a value read from a file that is not Python, and a replacement made, or a
+    value taken, outside the test directories: a module under the source directories is not
+    followed, since an item must be declared in a pull request that changes no code.
 ``cases-removed: <file>::<test>``
     A ``pytest.mark.parametrize`` list of a test (positional or ``argvalues=``) has fewer cases.
 ``skip-added: <file>::<function>``
@@ -616,6 +619,8 @@ class _Bindings:
 
     def __init__(self, tree: ast.Module) -> None:
         self.sites: dict[int, dict[str, list[_Site]]] = {}
+        # The names each function or class body declares ``global`` or ``nonlocal`` (see _declared).
+        self.declares: dict[int, dict[str, int]] = {}
         # Bindings of ``nonlocal`` names, placed once every other binding is known.
         self._nonlocal: list[tuple[tuple[ast.AST, ...], str, _Site]] = []
         module = (tree,)
@@ -627,14 +632,18 @@ class _Bindings:
             functions = [scope for scope in chain[1:-1] if not isinstance(scope, ast.ClassDef)]
             binding = [scope for scope in functions if name in self.sites.get(id(scope), {})]
             scope = (binding or functions or [chain[-1]])[-1]
-            self.sites.setdefault(id(scope), {}).setdefault(name, []).append(site)
+            self._add(scope, name, site)
+
+    def _add(self, scope: ast.AST, name: str, site: _Site) -> None:
+        sites = self.sites.setdefault(id(scope), {}).setdefault(name, [])
+        if site not in sites:  # the same alias twice adds nothing, and would double every lookup
+            sites.append(site)
 
     def _bind(self, chain: tuple[ast.AST, ...], declared: dict[str, int], name: str, site: _Site) -> None:
         if declared.get(name) == _NONLOCAL:
             self._nonlocal.append((chain, name, site))
             return
-        scope = chain[declared[name]] if name in declared else chain[-1]
-        self.sites.setdefault(id(scope), {}).setdefault(name, []).append(site)
+        self._add(chain[declared[name]] if name in declared else chain[-1], name, site)
 
     def _other(self, chain: tuple[ast.AST, ...], declared: dict[str, int], name: str) -> None:
         self._bind(chain, declared, name, ("other", [], ()))
@@ -649,7 +658,8 @@ class _Bindings:
             depth = len(chain)
             while depth > 1 and isinstance(chain[depth - 1], _COMPREHENSIONS):
                 depth -= 1
-            self._other(chain[:depth], declared if depth == len(chain) else {}, node.target.id)
+            around = declared if depth == len(chain) else self.declares.get(id(chain[depth - 1]), {})
+            self._other(chain[:depth], around, node.target.id)
             self._visit(node.value, chain, declared)
         elif isinstance(node, ast.Import | ast.ImportFrom):
             for name, site in _import_sites(node):
@@ -667,6 +677,8 @@ class _Bindings:
         self, node: ast.Assign | ast.AnnAssign, value: list[str], chain: tuple[ast.AST, ...], declared: dict[str, int]
     ) -> None:
         """``name = a.b``: each name target is an alias of *value*, read in the scopes of *chain*."""
+        if isinstance(node, ast.AnnAssign):
+            self._visit(node.annotation, chain, declared)
         for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
             if isinstance(target, ast.Name):
                 self._bind(chain, declared, target.id, ("alias", value, chain))
@@ -692,6 +704,7 @@ class _Bindings:
         inner = (*chain, node)
         body = node.body if isinstance(node.body, list) else [node.body]
         inside = _declared(body, inner)
+        self.declares[id(node)] = inside
         if not isinstance(node, ast.ClassDef):
             # Only this function's own arguments: a lambda in a default binds its own.
             arguments = node.args
@@ -712,9 +725,8 @@ class _Bindings:
         self._visit(node.generators[0].iter, chain, declared)
         inner = (*chain, node)
         for index, generator in enumerate(node.generators):
-            for target in ast.walk(generator.target):
-                if isinstance(target, ast.Name):
-                    self._other(inner, {}, target.id)
+            # Only the names the target stores: ``for pytest.state in ...`` reads pytest.
+            self._visit(generator.target, inner, {})
             for child in [*([generator.iter] if index else []), *generator.ifs]:
                 self._visit(child, inner, {})
         for child in [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]:
@@ -724,7 +736,7 @@ class _Bindings:
 def _meanings_in(
     name: str,
     chain: tuple[ast.AST, ...],
-    sites: dict[int, dict[str, list[_Site]]],
+    bindings: _Bindings,
     seen: frozenset[tuple[int, str]] = frozenset(),
 ) -> list[list[str]] | None:
     """Every dotted name that *name*, read in the innermost scope of *chain*, may stand for.
@@ -733,17 +745,19 @@ def _meanings_in(
     a class body is seen only from inside itself. Every binding in that scope counts, wherever it
     is and whether or not it runs; an import gives its dotted name, and an alias (``name = a.b``)
     is followed to what ``a`` stands for where it is read. None when any other binding is there:
-    what that binds is not known. A name bound nowhere stands for itself.
+    what that binds is not known. A name bound nowhere stands for itself. A scope that declares the
+    name ``global`` reads it from the module, whatever the scopes between bind.
     """
+    sites = bindings.sites
     last = len(chain) - 1
-    owner = next(
-        (
-            scope
-            for index, scope in reversed(list(enumerate(chain)))
-            if (index in (0, last) or not isinstance(scope, ast.ClassDef)) and name in sites.get(id(scope), {})
-        ),
-        None,
-    )
+    owner = None
+    for index, scope in reversed(list(enumerate(chain))):
+        if index != 0 and bindings.declares.get(id(scope), {}).get(name) == 0:
+            owner = chain[0] if name in sites.get(id(chain[0]), {}) else None
+            break
+        if (index in (0, last) or not isinstance(scope, ast.ClassDef)) and name in sites.get(id(scope), {}):
+            owner = scope
+            break
     if owner is None:
         return [[name]]
     key = (id(owner), name)
@@ -756,7 +770,7 @@ def _meanings_in(
         if kind == "import":
             meanings.append(parts)
             continue
-        found = _meanings_in(parts[0], where, sites, seen | {key})
+        found = _meanings_in(parts[0], where, bindings, seen | {key})
         if found is None:
             return None
         meanings += [[*meaning, *parts[1:]] for meaning in found]
@@ -1024,7 +1038,7 @@ class _Raising:
 
     def __init__(self, module: ast.Module) -> None:
         self.module = module
-        self._sites = _Bindings(module).sites
+        self._bindings = _Bindings(module)
 
     def called(self, func: ast.AST, scopes: tuple[ast.AST, ...]) -> bool:
         """Whether a call of *func*, read in *scopes* (innermost last), is one of them.
@@ -1036,8 +1050,24 @@ class _Raising:
         parts = _dotted(func)
         if not parts:
             return False
-        meanings = _meanings_in(parts[0], scopes, self._sites)
+        meanings = _meanings_in(parts[0], scopes, self._bindings)
         return meanings is not None and _raising([[*meaning, *parts[1:]] for meaning in meanings])
+
+
+def _children_except(node: ast.AST, visited: list[ast.AST]) -> list[ast.AST]:
+    """The nodes generic_visit would visit under *node*, but none of *visited* or what is under it."""
+    skip = {id(child) for child in visited}
+    pending, found = list(ast.iter_child_nodes(node)), []
+    while pending:
+        child = pending.pop(0)
+        if id(child) in skip:
+            continue
+        if any(id(inner) in skip for inner in ast.walk(child)):
+            # Only a comprehension's or a lambda's ``arguments`` node holds one: neither has a visitor.
+            pending[:0] = ast.iter_child_nodes(child)
+            continue
+        found.append(child)
+    return found
 
 
 class _TestScan(ast.NodeVisitor):
@@ -1172,8 +1202,16 @@ class _TestScan(ast.NodeVisitor):
 
     def _nested(self, node: ast.Lambda | ast.GeneratorExp | ast.ListComp | ast.SetComp | ast.DictComp) -> None:
         names = {ast.Lambda: "lambda", ast.GeneratorExp: "genexpr", ast.ListComp: "listcomp"}
+        # A lambda's defaults and a comprehension's first iterable run in the scope around it.
+        if isinstance(node, ast.Lambda):
+            outside = [*node.args.defaults, *(d for d in node.args.kw_defaults if d)]
+        else:
+            outside = [node.generators[0].iter]
+        for child in outside:
+            self.visit(child)
         self._scope(node, names.get(type(node), "setcomp" if isinstance(node, ast.SetComp) else "dictcomp"))
-        self.generic_visit(node)
+        for child in _children_except(node, outside):
+            self.visit(child)
         self._tables.pop()
         self._scopes.pop()
 
@@ -1614,32 +1652,48 @@ def _changed_hooks(label: str, before: dict[str, _Function], after: dict[str, _F
     }
 
 
-def _imported_modules(tree: ast.Module) -> set[str]:
-    """Every name an import in *tree* may load a module by: each part of its path, and each name taken."""
+def _imported_modules(tree: ast.Module, label: str) -> set[str]:
+    """Every name an import in *tree*, the file *label*, may load a module by.
+
+    That is each part of its path, each name taken, and for a relative import the packages it is
+    relative to (``from . import x`` runs the ``__init__.py`` of the file's own directory).
+    """
     names = set()
+    folders = PurePosixPath(label).parents
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names.update(part for alias in node.names for part in alias.name.split("."))
         elif isinstance(node, ast.ImportFrom):
             names.update((node.module or "").split("."))
             names.update(alias.name for alias in node.names)
+            names.update(folder.name for folder in folders[: min(node.level, len(folders))])
     return names - {""}
 
 
-def _replacement_items(base: Path, head: Path, tests: list[str], sources: list[str]) -> set[str]:
+def _conftest_files(root: Path, tests: list[str]) -> dict[str, Path]:
+    """The ``conftest.py`` files above the test directories that pytest loads for the tests in them."""
+    files = {}
+    for name in tests:
+        for folder in PurePosixPath(name).parents:
+            path = root / folder / "conftest.py"
+            if path.is_file():
+                files[(folder / "conftest.py").as_posix()] = path
+    return files
+
+
+def _replacement_items(base: Path, head: Path, tests: list[str]) -> set[str]:
     """The test files that may replace pytest.raises or pytest.warns and are new or changed.
 
-    A file counts as changed when its code does, or that of a module under the test or source
-    directories it imports, directly or through others, or of a ``conftest.py`` pytest loads for
-    it: what a replacement puts in place, and when it runs, may be set in any of them. A module
-    removed counts as changed. A module is matched by its file name (a package by its directory),
-    so two of the same name are not told apart: that can only report more.
+    A file counts as changed when its code does, or that of a module under the test directories it
+    imports, directly or through others, or of a ``conftest.py`` pytest loads for it: what a
+    replacement puts in place, and when it runs, may be set in any of them. A module removed counts
+    as changed. A module is matched by its file name (a package by its directory), so two of the
+    same name are not told apart: that can only report more. Modules under the source directories
+    are not followed: an item must be declared in a pull request that changes no code, which a
+    change there could never be.
     """
-    searched = [*tests, *sources]
-    head_files, base_files = _python_files(head, searched), _python_files(base, searched)
-    for root, files in ((head, head_files), (base, base_files)):
-        if (root / "conftest.py").is_file():  # pytest loads one at the root for every test
-            files["conftest.py"] = root / "conftest.py"
+    head_files = _python_files(head, tests) | _conftest_files(head, tests)
+    base_files = _python_files(base, tests) | _conftest_files(base, tests)
     trees = {label: _parse(path, label) for label, path in head_files.items()}
     changed = {
         label
@@ -1666,7 +1720,7 @@ def _replacement_items(base: Path, head: Path, tests: list[str], sources: list[s
             current = queue.pop()
             if current not in trees:
                 continue  # removed in the head: changed, with nothing more to follow
-            for name in _imported_modules(trees[current]):
+            for name in _imported_modules(trees[current], current):
                 for module in modules.get(name, set()) - reached:
                     reached.add(module)
                     queue.append(module)
@@ -1925,7 +1979,7 @@ def _lowered(before: object, after: object) -> bool:
 def find_items(base: Path, head: Path, config: dict) -> list[str]:
     """Every way the code under test weakens the checks of the base branch, as sorted item strings."""
     items = _test_items(base, head, config["tests"])
-    items |= _replacement_items(base, head, config["tests"], config["src"])
+    items |= _replacement_items(base, head, config["tests"])
     items |= _suppression_items(base, head, config["src"])
     items |= _setting_items(base, head, config)
     items |= _checker_items(base, head, config["checkers"])
@@ -2002,6 +2056,9 @@ def refuse_outside_links(root: Path, config: dict) -> None:
             # Every entry beside it, links to directories included (os.walk lists but does not enter them).
             for parent, names, files in os.walk(checker.parent):
                 paths += [Path(parent, entry) for entry in (*names, *files)]
+    for name in config["tests"]:
+        # The conftest.py files above a test directory, which raises-replaced reads.
+        paths += [root / folder / "conftest.py" for folder in PurePosixPath(name).parents]
     for name in (*config["src"], *config["tests"]):
         directory = root / name
         paths.append(directory)
