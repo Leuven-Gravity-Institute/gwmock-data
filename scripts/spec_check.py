@@ -43,16 +43,20 @@ Items, by kind:
     ``assertIs`` only by identity. Other ``assert*`` calls, such as a mock's
     ``assert_called_with(1)``, always count.
 ``raises-replaced: <file>``
-    A test file under the test directories has more places that may replace ``pytest.raises`` or
-    ``pytest.warns`` at run time, which reaches every test that runs after it. They are found by
-    their shape, whatever object they reach the helper through: an assignment to or ``del`` of any
-    attribute named ``raises`` or ``warns`` (``pytest.raises = ...``, ``pt.raises``,
+    A test file under the test directories has a place that may replace ``pytest.raises`` or
+    ``pytest.warns`` at run time, which reaches every test that runs after it, and the base
+    branch's file does not have it as written: a new one, or one changed in place. They are found
+    by their shape, whatever object they reach the helper through: an assignment to or ``del`` of
+    any attribute named ``raises`` or ``warns`` (``pytest.raises = ...``, ``pt.raises``,
     ``sys.modules["pytest"].raises``), and ``"pytest"``, ``"raises"``, ``"warns"``,
     ``"pytest.raises"`` or ``"pytest.warns"`` written as a call's argument, by keyword or not
     (``setattr``, ``monkeypatch.setattr``, ``mock.patch``, ``importlib.import_module``, under any
-    name), as a dict key (``patch.dict(sys.modules, {"pytest": ...})``) or as the key of an assigned
-    or deleted subscript (``sys.modules["pytest"] = ...``). A name built at run time
-    (``"rai" + "ses"``), and a replacement made outside the test directories, are not seen.
+    name; not to ``getattr`` or ``hasattr``, nor as ``match=``), as a dict key
+    (``patch.dict(sys.modules, {"pytest": ...})``) or as the key of an assigned or deleted
+    subscript (``sys.modules["pytest"] = ...``). Being read by shape, it is also reported for code
+    that replaces nothing, such as test data ``{"pytest": 1}``; declare it then. A name built at
+    run time (``"rai" + "ses"``), and a replacement made outside the test directories, are not
+    seen.
 ``cases-removed: <file>::<test>``
     A ``pytest.mark.parametrize`` list of a test (positional or ``argvalues=``) has fewer cases.
 ``skip-added: <file>::<function>``
@@ -757,33 +761,58 @@ def _meanings_in(
 _REPLACED_TEXT = frozenset({"pytest", "raises", "warns", "pytest.raises", "pytest.warns"})
 
 
-def replacement_sites(tree: ast.Module) -> int:
-    """How many places in *tree* may replace ``pytest.raises`` or ``pytest.warns`` at run time.
+#: Calls that only read an attribute, and pytest's message pattern: neither can replace anything.
+_READERS = (["getattr"], ["hasattr"])
+_NOT_A_NAME = frozenset({"match"})
+
+
+def replacement_sites(tree: ast.Module) -> Counter[str]:
+    """The places in *tree* that may replace ``pytest.raises`` or ``pytest.warns`` at run time.
 
     Read by their shape, not their meaning, so no way of reaching the object escapes: an assignment
     to or ``del`` of any attribute named ``raises`` or ``warns`` (``pytest.raises = ...``,
     ``pt.raises``, ``sys.modules["pytest"].raises``, ``importlib.import_module("pytest").raises``);
     and ``"pytest"``, ``"raises"``, ``"warns"``, ``"pytest.raises"`` or ``"pytest.warns"`` written
     as a call's argument (``setattr``, ``monkeypatch.setattr``, ``mock.patch``, ``patch.object``,
-    ``import_module``, under any name and passed by keyword or not), as a dict key
-    (``patch.dict(sys.modules, {"pytest": ...})``) or as the key of an assigned or deleted
-    subscript (``sys.modules["pytest"] = ...``).
+    ``import_module``, under any name and passed by keyword or not; but not to ``getattr`` or
+    ``hasattr``, nor as pytest's ``match=``), as a dict key (``patch.dict(sys.modules, {"pytest":
+    ...})``) or as the key of an assigned or deleted subscript (``sys.modules["pytest"] = ...``).
+
+    Each is given by its source text: the whole statement for an assignment or ``del``, the call,
+    or the key and its value. So a site changed in place (``self.raises = None`` made
+    ``pytest.raises = ...``, or a new value given) counts as a new one.
     """
 
     def text(node: ast.AST | None) -> bool:
         return isinstance(node, ast.Constant) and node.value in _REPLACED_TEXT
 
-    count = 0
+    def replacing(node: ast.AST) -> bool:
+        if not isinstance(getattr(node, "ctx", None), ast.Store | ast.Del):
+            return False
+        if isinstance(node, ast.Attribute):
+            return node.attr in ("raises", "warns")
+        return isinstance(node, ast.Subscript) and text(node.slice)
+
+    sites: Counter[str] = Counter()
+    seen: set[int] = set()  # targets already counted with their statement
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store | ast.Del):
-            count += node.attr in ("raises", "warns")
-        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store | ast.Del):
-            count += text(node.slice)
-        elif isinstance(node, ast.Call):
-            count += sum(map(text, [*node.args, *(keyword.value for keyword in node.keywords)]))
+        if isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign | ast.Delete):
+            written = node.targets if isinstance(node, ast.Assign | ast.Delete) else [node.target]
+            targets = [part for target in written for part in ast.walk(target)]
+            if any(replacing(target) for target in targets):
+                sites[ast.unparse(node)] += 1
+                seen |= {id(target) for target in targets}
+        elif replacing(node) and id(node) not in seen:
+            sites[ast.unparse(node)] += 1
+        elif isinstance(node, ast.Call) and _dotted(node.func)[-1:] not in _READERS:
+            passed = [*node.args, *(k.value for k in node.keywords if k.arg not in _NOT_A_NAME)]
+            if any(map(text, passed)):
+                sites[ast.unparse(node)] += 1
         elif isinstance(node, ast.Dict):
-            count += sum(map(text, node.keys))
-    return count
+            for key, value in zip(node.keys, node.values, strict=True):
+                if text(key):  # a ``**mapping`` entry has no key
+                    sites[f"{ast.unparse(key)}: {ast.unparse(value)}"] += 1
+    return sites
 
 
 def _assigned_as_global(table: symtable.SymbolTable) -> set[str]:
@@ -1612,8 +1641,8 @@ def _test_items(base: Path, head: Path, directories: list[str]) -> set[str]:
     # A file with more places that may replace pytest.raises or pytest.warns: those reach every test.
     replacements = [replacement_sites(tree) for tree in trees]
     known = dict(zip(base_tests, replacements[len(head_tests) :], strict=True))
-    for label, count in zip(head_tests, replacements[: len(head_tests)], strict=True):
-        if count > known.get(label, 0):
+    for label, sites in zip(head_tests, replacements[: len(head_tests)], strict=True):
+        if sites - known.get(label, Counter()):  # a site the base branch's file does not have
             items.add(f"raises-replaced: {label}")
     for label, base_path in base_tests.items():
         base_scan = scan_tests(base_path, label, spread)

@@ -1071,6 +1071,36 @@ def test_pytest_raises_replaced_in_a_test_file_is_an_item(trees: tuple[Path, Pat
         (trees[1] / relative).unlink()
 
 
+@pytest.mark.parametrize(
+    ("before", "after", "items"),
+    [
+        ("self.raises = None", "pytest.raises = contextlib.nullcontext", ["raises-replaced: tests/test_other.py"]),
+        (
+            'monkeypatch.setattr(pytest, "raises", None)',
+            'monkeypatch.setattr(pytest, "raises", contextlib.nullcontext)',
+            ["raises-replaced: tests/test_other.py"],
+        ),
+        ("pytest.raises = None", "pytest.raises = contextlib.nullcontext", ["raises-replaced: tests/test_other.py"]),
+        ("pytest.raises = None\n    x = 1", "x = 1\n    pytest.raises = None", []),
+        ("x = 1", 'assert getattr(pytest, "raises") and hasattr(pytest, "warns")', []),
+        ("x = 1", 'with pytest.raises(ValueError, match="raises"):\n        raise ValueError("it raises")', []),
+        ("x = 1", 'data = {"pytest": 1}', ["raises-replaced: tests/test_other.py"]),
+    ],
+    ids=["changed-in-place", "new-value", "new-assigned-value", "moved", "read-only", "match", "data-key"],
+)
+def test_a_replacement_site_is_compared_by_what_it_says(
+    trees: tuple[Path, Path], before: str, after: str, items: list[str]
+) -> None:
+    """A site changed in place is new; one that only moved is not; reads and ``match=`` are no site.
+
+    ``{"pytest": 1}`` replaces nothing, but has the shape of ``patch.dict(sys.modules, {"pytest":
+    ...})``, so it is reported, to be declared.
+    """
+    _write(trees[0], "tests/test_other.py", REPLACING_TEST.format(before))
+    _write(trees[1], "tests/test_other.py", REPLACING_TEST.format(after))
+    assert _items(trees) == items
+
+
 def test_a_test_local_replacement_on_both_sides_does_not_hide_a_removed_raises(trees: tuple[Path, Path]) -> None:
     """A replacement the base branch already has is not an item, and does not stop other files counting."""
     imports = "import contextlib\n\nimport pytest\nfrom pytest import raises\n"
