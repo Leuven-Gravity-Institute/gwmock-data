@@ -55,12 +55,14 @@ Items, by kind:
     ``"raises"``, ``"warns"``, ``"pytest.raises"`` or ``"pytest.warns"`` written as a call's
     argument, by keyword or not (``setattr``, ``monkeypatch.setattr``, ``mock.patch``,
     ``importlib.import_module``, ``getattr``, under any name; not as the ``match=`` of ``raises``
-    or ``warns``), as a dict key (``patch.dict(sys.modules, {"pytest": ...})``) or as the key of an
+    or ``warns``) or as a keyword's name (``pytest.__dict__.update(raises=...)``), as a dict key (``patch.dict(sys.modules, {"pytest": ...})``) or as the key of an
     assigned or deleted subscript (``sys.modules["pytest"] = ...``). Being read by shape, it is
     also reported for code that replaces nothing, such as ``getattr(pytest, "raises")`` or test
     data ``{"pytest": 1}``; declare it then. Not seen: a name built at run time (``"rai" +
-    "ses"``), a module loaded other than by an import statement or as a ``conftest.py``, a value
-    read from a file that is not Python, and a replacement made outside the test directories.
+    "ses"``), held in a variable (``setattr(pytest, name, ...)``) or passed by unpacking
+    (``setattr(pytest, *spec)``), a module loaded other than by an import statement or as a
+    ``conftest.py``, a value read from a file that is not Python, and a replacement made outside
+    the test directories.
 ``cases-removed: <file>::<test>``
     A ``pytest.mark.parametrize`` list of a test (positional or ``argvalues=``) has fewer cases.
 ``skip-added: <file>::<function>``
@@ -773,7 +775,8 @@ def replacement_sites(tree: ast.Module) -> int:
     ``pt.raises``, ``sys.modules["pytest"].raises``, ``importlib.import_module("pytest").raises``);
     and ``"pytest"``, ``"raises"``, ``"warns"``, ``"pytest.raises"`` or ``"pytest.warns"`` written
     as a call's argument (``setattr``, ``monkeypatch.setattr``, ``mock.patch``, ``patch.object``,
-    ``import_module``, under any name and passed by keyword or not), as a dict key
+    ``import_module``, under any name and passed by keyword or not) or as the name of a keyword
+    (``vars(pytest).update(raises=...)``), as a dict key
     (``patch.dict(sys.modules, {"pytest": ...})``) or as the key of an assigned or deleted
     subscript (``sys.modules["pytest"] = ...``). A call to ``getattr`` or ``hasattr`` is a site
     too: another module may have replaced the builtin. Only the ``match=`` of a call to ``raises``
@@ -791,8 +794,9 @@ def replacement_sites(tree: ast.Module) -> int:
             count += text(node.slice)
         elif isinstance(node, ast.Call):
             pattern = _dotted(node.func)[-1:] in (["raises"], ["warns"])
-            keywords = [k.value for k in node.keywords if not (pattern and k.arg == "match")]
-            count += sum(map(text, [*node.args, *keywords]))
+            keywords = [k for k in node.keywords if not (pattern and k.arg == "match")]
+            count += sum(map(text, [*node.args, *(k.value for k in keywords)]))
+            count += sum(k.arg in _REPLACED_TEXT for k in keywords)  # update(raises=...)
         elif isinstance(node, ast.Dict):
             count += sum(map(text, node.keys))
     return count
@@ -1633,6 +1637,9 @@ def _replacement_items(base: Path, head: Path, tests: list[str], sources: list[s
     """
     searched = [*tests, *sources]
     head_files, base_files = _python_files(head, searched), _python_files(base, searched)
+    for root, files in ((head, head_files), (base, base_files)):
+        if (root / "conftest.py").is_file():  # pytest loads one at the root for every test
+            files["conftest.py"] = root / "conftest.py"
     trees = {label: _parse(path, label) for label, path in head_files.items()}
     changed = {
         label
@@ -1651,7 +1658,7 @@ def _replacement_items(base: Path, head: Path, tests: list[str], sources: list[s
         folders = PurePosixPath(label).parents
         reached = {label} | {
             other
-            for other in trees
+            for other in {*head_files, *base_files}  # one removed in the head is changed
             if PurePosixPath(other).name == "conftest.py" and PurePosixPath(other).parent in folders
         }
         queue = list(reached)

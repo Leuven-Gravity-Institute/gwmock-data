@@ -1098,6 +1098,7 @@ REPLACED = ["raises-replaced: tests/test_other.py"]
         ("x = 1", 'with pytest.raises(ValueError, match="raises"):\n        raise ValueError("it raises")', []),
         ("x = 1", 'configure(match="raises")', REPLACED),
         ("x = 1", 'data = {"pytest": 1}', REPLACED),
+        ("x = 1", "pytest.__dict__.update(raises=contextlib.nullcontext)", REPLACED),
     ],
     ids=[
         "changed-in-place",
@@ -1113,6 +1114,7 @@ REPLACED = ["raises-replaced: tests/test_other.py"]
         "match",
         "match-elsewhere",
         "data-key",
+        "keyword-name",
     ],
 )
 def test_a_file_that_may_replace_raises_is_an_item_when_its_code_changes(
@@ -1142,6 +1144,7 @@ def test_a_file_that_may_replace_raises_is_an_item_when_its_code_changes(
         ("src/pkg/__init__.py", "from pkg import replacement", REPLACED),
         ("tests/tools/helper.py", "from tools import helper", REPLACED),
         ("tests/conftest.py", "", REPLACED),
+        ("conftest.py", "", REPLACED),
         ("tests/helper.py", "from other import replacement", []),
     ],
     ids=[
@@ -1152,6 +1155,7 @@ def test_a_file_that_may_replace_raises_is_an_item_when_its_code_changes(
         "package",
         "module-imported-by-name",
         "conftest",
+        "root-conftest",
         "not-imported",
     ],
 )
@@ -1168,13 +1172,18 @@ def test_a_file_that_may_replace_raises_is_an_item_when_a_module_it_imports_chan
     assert _items(trees) == items
 
 
+@pytest.mark.parametrize(
+    ("module", "imports"),
+    [("tests/helper.py", "import helper\n"), ("tests/conftest.py", "")],
+    ids=["helper", "conftest"],
+)
 def test_a_file_that_may_replace_raises_is_an_item_when_a_module_it_imports_is_removed(
-    trees: tuple[Path, Path],
+    trees: tuple[Path, Path], module: str, imports: str
 ) -> None:
-    """A removed module is changed too: the import may now find another, or fail and be caught."""
+    """A removed module, or conftest.py, is changed too: what it supplied is gone or found elsewhere."""
     for root in trees:
-        _write(root, "tests/test_other.py", "import helper\n" + REPLACING_TEST.format("pytest.raises = None"))
-    _write(trees[0], "tests/helper.py", "replacement = None\n")
+        _write(root, "tests/test_other.py", imports + REPLACING_TEST.format("pytest.raises = None"))
+    _write(trees[0], module, "replacement = None\n")
     assert _items(trees) == REPLACED
 
 
