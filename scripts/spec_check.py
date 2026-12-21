@@ -432,15 +432,96 @@ def _import_bindings(node: ast.AST) -> list[tuple[str, list[str]]]:
     return pairs
 
 
+def _expanded(names: dict[str, list[list[str]]], parts: list[str]) -> list[list[str]]:
+    """Every dotted name *parts* may stand for: as written, and with each bound prefix replaced.
+
+    A prefix is bound when *names* has it, as a plain name (``pt``) or a dotted one (``holder.off``).
+    """
+    found = [parts]
+    for end in range(len(parts), 0, -1):
+        found += ([*bound, *parts[end:]] for bound in names.get(".".join(parts[:end]), []))
+    return found
+
+
+def _alias_pairs(target: ast.AST, value: ast.AST) -> list[tuple[str, ast.AST]]:
+    """The names and attributes *target* binds, each with the expression it is bound to.
+
+    Unpacking a tuple or list display pairs targets and values by position, nested displays and a
+    starred target included (the starred target, a list, is bound to nothing). Unpacking anything
+    else binds every target to the whole value, so a name unpacked from it is never missed.
+    """
+    if isinstance(target, ast.Name | ast.Attribute):
+        parts = _dotted(target)
+        return [(".".join(parts), value)] if parts else []
+    if not isinstance(target, ast.Tuple | ast.List):
+        return []
+    elements = target.elts
+    stars = [i for i, element in enumerate(elements) if isinstance(element, ast.Starred)]
+    if isinstance(value, ast.Tuple | ast.List) and not any(isinstance(v, ast.Starred) for v in value.elts):
+        values = value.elts
+        if not stars and len(values) == len(elements):
+            return [
+                pair for element, item in zip(elements, values, strict=True) for pair in _alias_pairs(element, item)
+            ]
+        if len(stars) == 1 and len(values) >= len(elements) - 1:
+            star, after = stars[0], len(elements) - stars[0] - 1
+            pairs = [p for e, v in zip(elements[:star], values[:star], strict=True) for p in _alias_pairs(e, v)]
+            if after:
+                pairs += [
+                    p for e, v in zip(elements[-after:], values[-after:], strict=True) for p in _alias_pairs(e, v)
+                ]
+            return pairs
+    return [pair for element in elements for pair in _alias_pairs(element, value)]
+
+
+def _iterated(node: ast.AST) -> list[ast.AST]:
+    """What a ``for`` or comprehension target may be bound to by iterating over *node*.
+
+    Each element of a tuple, list or set display, or *node* itself when it is not one.
+    """
+    if isinstance(node, ast.Tuple | ast.List | ast.Set):
+        return [element.value if isinstance(element, ast.Starred) else element for element in node.elts]
+    return [node]
+
+
+def _alias_bindings(tree: ast.Module) -> list[tuple[str, list[str]]]:
+    """Every name or attribute the module binds to a dotted name, with that dotted name.
+
+    The bindings are ``=`` (chained, annotated or unpacking), ``:=``, a ``for`` or comprehension
+    target (to each element of a display it iterates over) and a ``with`` target. A ``with`` target
+    is bound to the context expression and, as that may hand back what it was given
+    (``contextlib.nullcontext(pytest.skip)``), to each argument of a call there.
+    """
+    pairs: list[tuple[str, ast.AST]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            pairs += (pair for target in node.targets for pair in _alias_pairs(target, node.value))
+        elif isinstance(node, ast.AnnAssign | ast.NamedExpr) and node.value is not None:
+            pairs += _alias_pairs(node.target, node.value)
+        elif isinstance(node, ast.For | ast.AsyncFor | ast.comprehension):
+            pairs += (pair for item in _iterated(node.iter) for pair in _alias_pairs(node.target, item))
+        elif isinstance(node, ast.With | ast.AsyncWith):
+            for item in node.items:
+                if item.optional_vars is None:
+                    continue
+                context = item.context_expr
+                values = [context, *(context.args if isinstance(context, ast.Call) else [])]
+                values += (k.value for k in (context.keywords if isinstance(context, ast.Call) else []))
+                pairs += (pair for value in values for pair in _alias_pairs(item.optional_vars, value))
+    return [(name, parts) for name, value in pairs if (parts := _dotted(value))]
+
+
 def _imported_names(tree: ast.Module) -> dict[str, list[list[str]]]:
     """The names a module's imports bind, each with every dotted name it is bound to.
 
     ``from pytest import skip as off`` binds ``off`` to ``pytest.skip``; ``import pytest as pt`` binds
     ``pt`` to ``pytest``; ``from pytest import *`` binds each of pytest's skip, ``raises``, ``warns``
-    and ``mark`` names to itself; an assignment such as ``off = pytest.skip``, ``s: Any = off`` or
-    ``a = b = off`` binds its names like an import, followed through any chain of such aliases. A
-    name keeps every meaning any of these gives it, in any order and anywhere in the module, so a
-    later binding of the same name cannot hide an earlier one.
+    and ``mark`` names to itself. Every other binding of a name or attribute to a dotted name (see
+    _alias_bindings), such as ``off = pytest.skip``, ``s: Any = off``, ``a = b = off``,
+    ``keep, off = print, pytest.skip``, ``holder.off = pytest.skip`` or ``pt = pytest``, binds it
+    like an import, followed through any chain of such aliases. A name keeps every meaning any of
+    these gives it, in any order and anywhere in the module, so a later binding of the same name
+    cannot hide an earlier one.
     """
     names: dict[str, list[list[str]]] = {}
 
@@ -451,25 +532,18 @@ def _imported_names(tree: ast.Module) -> dict[str, list[list[str]]]:
     for node in ast.walk(tree):
         for name, value in _import_bindings(node):
             bind(name, value)
-    aliases = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            targets, value = node.targets, node.value
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            targets, value = [node.target], node.value
-        else:
-            continue
-        parts = _dotted(value)
-        aliases += [(target.id, parts) for target in targets if parts and isinstance(target, ast.Name)]
+    aliases = _alias_bindings(tree)
     # Repeat until nothing new is bound, so an alias of an alias is found whatever the order. A
-    # meaning is kept as its root and last name only, so the passes end: there are finitely many.
+    # meaning is kept as its root and last name only (or the root alone, for the module itself),
+    # so the passes end: there are finitely many.
     changed = True
     while changed:
         changed = False
         for name, parts in aliases:
-            for value in [parts, *([*bound, *parts[1:]] for bound in names.get(parts[0], []))]:
-                meaning = [value[0], value[-1]]
-                if value[0] in _ROOTS and value[-1] in _STAR_NAMES and meaning not in names.get(name, []):
+            for value in _expanded(names, parts):
+                meaning = [value[0], value[-1]] if len(value) > 1 else value[:1]
+                wanted = len(value) == 1 or value[-1] in _STAR_NAMES
+                if value[0] in _ROOTS and wanted and meaning not in names.get(name, []):
                     bind(name, meaning)
                     changed = True
     return names
@@ -1100,8 +1174,8 @@ class _TestScan(ast.NodeVisitor):
     def _resolve(self, node: ast.AST) -> list[list[str]]:
         """Every dotted name *node* may stand for.
 
-        That is the name as written, and with its first name replaced by each thing the module binds
-        that name to. Scopes and order are not followed: a name read anywhere in the module may stand for anything
+        That is the name as written, and with each leading part the module binds (a name, or an
+        attribute such as ``holder.off``) replaced by each thing it is bound to. Scopes and order are not followed: a name read anywhere in the module may stand for anything
         any binding in it gave the name, even where a function, class or comprehension binds the same
         name to something else. That can only report a skip that is not one (to be declared), never
         hide one that is.
@@ -1109,7 +1183,7 @@ class _TestScan(ast.NodeVisitor):
         parts = _dotted(node)
         if not parts:
             return []
-        return [parts, *([*bound, *parts[1:]] for bound in self._imported.get(parts[0], []))]
+        return _expanded(self._imported, parts)
 
     def _judged(self, func: ast.AST, names: list[list[str]]) -> list[list[str]]:
         """The meanings of a called name that may judge it unable to fail.
@@ -1247,7 +1321,11 @@ class _TestScan(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
-        if node.attr in _SKIPS and any({"pytest", "unittest", "mark"} & set(name) for name in self._resolve(node)):
+        # ``pytest.skip`` as written, or an attribute an alias stored a skip to (``holder.off``) read.
+        names = self._resolve(node)
+        if (node.attr in _SKIPS and any({"pytest", "unittest", "mark"} & set(name) for name in names)) or (
+            isinstance(node.ctx, ast.Load) and any(name[-1] in _SKIPS and name[0] in _ROOTS for name in names)
+        ):
             self._current().skips += 1
         self.generic_visit(node)
 

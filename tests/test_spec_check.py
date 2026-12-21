@@ -912,6 +912,84 @@ def test_a_skip_reached_through_any_assignment_is_an_item(trees: tuple[Path, Pat
     assert _items(trees) == ["skip-added: tests/test_grid.py::test_grid"]
 
 
+@pytest.mark.parametrize(
+    ("imports", "call"),
+    [
+        ("keep, off = print, pytest.skip\n", 'off("later")'),
+        ("[off, *rest] = [pytest.skip, 1, 2]\n", 'off("later")'),
+        ("*rest, off = 1, 2, pytest.skip\n", 'off("later")'),
+        ("(keep, (off, other)) = (print, (pytest.skip, 1))\n", 'off("later")'),
+        ("keep, off = pytest.skip\n", 'off("later")'),
+        ("print(off := pytest.skip)\n", 'off("later")'),
+        ("for off in (print, pytest.skip):\n    pass\n", 'off("later")'),
+        ("for keep, off in [(print, pytest.skip)]:\n    pass\n", 'off("later")'),
+        ("skips = [off for off in [pytest.skip]]\n", 'off("later")'),
+        ("import contextlib\nwith contextlib.nullcontext(pytest.skip) as off:\n    pass\n", 'off("later")'),
+        (
+            "import contextlib\nwith contextlib.nullcontext(enter_result=pytest.skip) as off:\n    pass\n",
+            'off("later")',
+        ),
+        ("with pytest.skip as off:\n    pass\n", 'off("later")'),
+        ("class Holder:\n    pass\nholder = Holder()\nholder.off = pytest.skip\n", 'holder.off("later")'),
+        (
+            "holder = type('Holder', (), {})\nholder.inner = holder\nholder.inner.off = pytest.skip\n",
+            'holder.inner.off("later")',
+        ),
+        ("pt = pytest\n", 'pt.skip("later")'),
+        ("import pytest as py\npt = py\nqt = pt\n", 'qt.importorskip("h5py")'),
+        ("pt: object = pytest\n", 'pt.importorskip("h5py")'),
+        ("import unittest\nut = unittest\n", "ut.skip('later')(lambda: None)"),
+    ],
+    ids=[
+        "tuple",
+        "list-with-star",
+        "star-suffix",
+        "nested-tuple",
+        "unpacked-value",
+        "walrus",
+        "for-target",
+        "for-tuple-target",
+        "comprehension-target",
+        "with-target",
+        "with-keyword",
+        "with-dotted",
+        "attribute-target",
+        "nested-attribute-target",
+        "pytest-module-alias",
+        "alias-of-a-module-alias",
+        "annotated-module-alias",
+        "unittest-module-alias",
+    ],
+)
+def test_a_skip_reached_through_any_binding_form_is_an_item(trees: tuple[Path, Path], imports: str, call: str) -> None:
+    """A name bound to a skip by unpacking, ``:=``, a ``for`` or ``with`` target or an attribute is a skip.
+
+    So is an attribute read through a name bound to the pytest or unittest module itself.
+    """
+    for root in trees:
+        _write(root, "tests/test_grid.py", TEST_FILE.replace("import pytest\n", "import pytest\n" + imports, 1))
+    _edit(trees, "tests/test_grid.py", "    assert n > 0\n", f"    {call}\n    assert n > 0\n")
+    assert _items(trees) == ["skip-added: tests/test_grid.py::test_grid"]
+
+
+@pytest.mark.parametrize(
+    ("imports", "call"),
+    [
+        ("off, keep = pytest.skip, print\n", 'keep("later")'),
+        ("[keep, *rest] = [print, pytest.skip]\n", 'keep("later")'),
+        ("for keep, off in [(print, pytest.skip)]:\n    pass\n", 'keep("later")'),
+        ("class Holder:\n    pass\nholder = Holder()\nholder.off = pytest.skip\n", 'holder.keep("later")'),
+    ],
+    ids=["tuple-neighbour", "star-neighbour", "for-tuple-neighbour", "other-attribute"],
+)
+def test_a_name_unpacked_beside_a_skip_is_not_a_skip(trees: tuple[Path, Path], imports: str, call: str) -> None:
+    """Unpacking pairs targets and values by position, and an attribute alias binds only that attribute."""
+    for root in trees:
+        _write(root, "tests/test_grid.py", TEST_FILE.replace("import pytest\n", "import pytest\n" + imports, 1))
+    _edit(trees, "tests/test_grid.py", "    assert n > 0\n", f"    {call}\n    assert n > 0\n")
+    assert _items(trees) == []
+
+
 def test_a_name_only_assigned_over_an_imported_skip_is_not_a_skip(trees: tuple[Path, Path]) -> None:
     """Binding a name that an import bound to a skip, without reading it, is not a skip."""
     for root in trees:
