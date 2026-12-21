@@ -768,6 +768,154 @@ def test_a_skip_in_an_added_test_is_not_an_item(trees: tuple[Path, Path]) -> Non
 
 
 @pytest.mark.parametrize(
+    ("text", "item"),
+    [
+        ('import pytest\n\n\ndef off():\n    pytest.skip("later")\n', "off"),
+        ('import pytest\n\npytest.skip("later", allow_module_level=True)\n', "<module>"),
+        (
+            'import pytest\n\n\nclass TestLike:\n    def test_off(self):\n        pytest.skip("later")\n',
+            "TestLike.test_off",
+        ),
+    ],
+    ids=["function", "module", "test-named"],
+)
+def test_a_skip_in_an_added_helper_module_is_an_item(trees: tuple[Path, Path], text: str, item: str) -> None:
+    """A helper module the pull request adds can be imported by existing tests: none of it is a test."""
+    _write(trees[1], "tests/helpers.py", text)
+    _edit(trees, "tests/test_grid.py", "import pytest\n", "import pytest\nfrom tests.helpers import *\n")
+    assert _items(trees) == [f"skip-added: tests/helpers.py::{item}"]
+
+
+def test_a_skip_in_a_helper_of_an_added_test_module_is_an_item(trees: tuple[Path, Path]) -> None:
+    """A helper in a test module the pull request adds can be imported by existing tests; its tests skip only themselves."""
+    _write(
+        trees[1],
+        "tests/test_new.py",
+        'import pytest\n\n\ndef off():\n    pytest.skip("later")\n\n\ndef test_new():\n    pytest.skip("later")\n',
+    )
+    assert _items(trees) == ["skip-added: tests/test_new.py::off"]
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "item"),
+    [
+        (
+            "    assert n > 0\n",
+            '    def later():\n        pytest.skip("later")\n\n    later()\n    assert n > 0\n',
+            "test_grid.later",
+        ),
+        (
+            "    assert n > 0\n",
+            '    def test_later():\n        pytest.skip("later")\n\n    test_later()\n    assert n > 0\n',
+            "test_grid.test_later",
+        ),
+        (
+            "    def test_split(self):\n        assert self is not None\n",
+            (
+                '    def later(self):\n        pytest.skip("later")\n\n'
+                "    def test_split(self):\n        self.later()\n        assert self is not None\n"
+            ),
+            "TestSplit.later",
+        ),
+        (
+            "    def test_split(self):\n",
+            '    class Later:\n        def test_off(self):\n            pytest.skip("later")\n\n    def test_split(self):\n',
+            "TestSplit.Later.test_off",
+        ),
+    ],
+    ids=["nested-helper", "nested-test-named", "method-of-existing-class", "non-test-class-in-existing-class"],
+)
+def test_a_skip_in_a_helper_added_inside_an_existing_test_is_an_item(
+    trees: tuple[Path, Path], old: str, new: str, item: str
+) -> None:
+    """A function nested in an existing test, or a method added to an existing test class, is not a test pytest collects."""
+    _edit(trees, "tests/test_grid.py", old, new)
+    assert _items(trees) == [f"skip-added: tests/test_grid.py::{item}"]
+
+
+def test_a_test_added_to_an_existing_test_class_may_skip_itself(trees: tuple[Path, Path]) -> None:
+    """A test method the pull request adds to an existing test class skips only itself."""
+    _edit(
+        trees,
+        "tests/test_grid.py",
+        "    def test_split(self):\n",
+        '    def test_later(self):\n        pytest.skip("later")\n\n    def test_split(self):\n',
+    )
+    assert _items(trees) == []
+
+
+HOOK = "def pytest_collection_modifyitems(config, items):\n    items.sort(key=str)\n"
+
+
+@pytest.mark.parametrize(
+    ("relative", "text", "item"),
+    [
+        (
+            "tests/conftest.py",
+            (
+                "def pytest_collection_modifyitems(config, items):\n"
+                "    config.hook.pytest_deselected(items=items[1:])\n    items[:] = items[:1]\n"
+            ),
+            "pytest_collection_modifyitems",
+        ),
+        (
+            "tests/conftest.py",
+            'def pytest_collection_modifyitems(items):\n    for item in items:\n        item.add_marker("skip")\n',
+            "pytest_collection_modifyitems",
+        ),
+        (
+            "tests/conftest.py",
+            (
+                'import pytest\n\n\n@pytest.hookimpl(specname="pytest_collection_modifyitems")\ndef prune(items):\n'
+                "    items.clear()\n"
+            ),
+            "prune",
+        ),
+        (
+            "tests/plugin.py",
+            "class Off:\n    def pytest_runtest_protocol(self, item, nextitem):\n        return True\n",
+            "Off.pytest_runtest_protocol",
+        ),
+    ],
+    ids=["deselect", "mark-by-name", "hookimpl", "plugin-class"],
+)
+def test_an_added_hook_is_an_item(trees: tuple[Path, Path], relative: str, text: str, item: str) -> None:
+    """A pytest hook the pull request adds can deselect, skip or pass existing tests without calling a skip."""
+    _write(trees[1], relative, text)
+    assert _items(trees) == [f"hook-changed: {relative}::{item}"]
+
+
+@pytest.mark.parametrize(
+    ("new", "items"),
+    [
+        (HOOK + "    items[:] = items[:1]\n", ["hook-changed: tests/conftest.py::pytest_collection_modifyitems"]),
+        ("X = 1\n", ["hook-changed: tests/conftest.py::pytest_collection_modifyitems"]),
+        ("# Sorted, so the order is stable.\n" + HOOK, []),
+    ],
+    ids=["changed", "removed", "comment-only"],
+)
+def test_a_changed_or_removed_hook_is_an_item(trees: tuple[Path, Path], new: str, items: list[str]) -> None:
+    """A hook the base branch has is compared by its syntax tree: comments and formatting do not count."""
+    _write(trees[0], "tests/conftest.py", HOOK)
+    _write(trees[1], "tests/conftest.py", new)
+    assert _items(trees) == items
+
+
+def test_a_hook_in_a_removed_file_is_an_item(trees: tuple[Path, Path]) -> None:
+    """Removing a conftest.py removes its hooks."""
+    _write(trees[0], "tests/conftest.py", HOOK)
+    assert _items(trees) == ["hook-changed: tests/conftest.py::pytest_collection_modifyitems"]
+
+
+def test_a_hook_that_adds_a_skip_is_one_item(trees: tuple[Path, Path]) -> None:
+    """A hook whose change is already a skip-added item is not reported twice."""
+    _write(
+        trees[1], "tests/conftest.py", 'import pytest\n\n\ndef pytest_runtest_setup(item):\n    pytest.skip("off")\n'
+    )
+    assert _items(trees) == ["skip-added: tests/conftest.py::pytest_runtest_setup"]
+
+
+@pytest.mark.parametrize(
     ("old", "new", "item"),
     [
         ("atol=1e-12", "atol=1e-6", "_close atol"),
