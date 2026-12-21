@@ -917,6 +917,7 @@ def test_a_skip_reached_through_any_assignment_is_an_item(trees: tuple[Path, Pat
     [
         ("keep, off = print, pytest.skip\n", 'off("later")'),
         ("[off, *rest] = [pytest.skip, 1, 2]\n", 'off("later")'),
+        ("*rest, off = 1, 2, pytest.skip\n", 'off("later")'),
         ("(keep, (off, other)) = (print, (pytest.skip, 1))\n", 'off("later")'),
         ("keep, off = pytest.skip\n", 'off("later")'),
         ("print(off := pytest.skip)\n", 'off("later")'),
@@ -924,6 +925,10 @@ def test_a_skip_reached_through_any_assignment_is_an_item(trees: tuple[Path, Pat
         ("for keep, off in [(print, pytest.skip)]:\n    pass\n", 'off("later")'),
         ("skips = [off for off in [pytest.skip]]\n", 'off("later")'),
         ("import contextlib\nwith contextlib.nullcontext(pytest.skip) as off:\n    pass\n", 'off("later")'),
+        (
+            "import contextlib\nwith contextlib.nullcontext(enter_result=pytest.skip) as off:\n    pass\n",
+            'off("later")',
+        ),
         ("with pytest.skip as off:\n    pass\n", 'off("later")'),
         ("class Holder:\n    pass\nholder = Holder()\nholder.off = pytest.skip\n", 'holder.off("later")'),
         (
@@ -938,6 +943,7 @@ def test_a_skip_reached_through_any_assignment_is_an_item(trees: tuple[Path, Pat
     ids=[
         "tuple",
         "list-with-star",
+        "star-suffix",
         "nested-tuple",
         "unpacked-value",
         "walrus",
@@ -945,6 +951,7 @@ def test_a_skip_reached_through_any_assignment_is_an_item(trees: tuple[Path, Pat
         "for-tuple-target",
         "comprehension-target",
         "with-target",
+        "with-keyword",
         "with-dotted",
         "attribute-target",
         "nested-attribute-target",
@@ -969,10 +976,11 @@ def test_a_skip_reached_through_any_binding_form_is_an_item(trees: tuple[Path, P
     ("imports", "call"),
     [
         ("off, keep = pytest.skip, print\n", 'keep("later")'),
+        ("[keep, *rest] = [print, pytest.skip]\n", 'keep("later")'),
         ("for keep, off in [(print, pytest.skip)]:\n    pass\n", 'keep("later")'),
         ("class Holder:\n    pass\nholder = Holder()\nholder.off = pytest.skip\n", 'holder.keep("later")'),
     ],
-    ids=["tuple-neighbour", "for-tuple-neighbour", "other-attribute"],
+    ids=["tuple-neighbour", "star-neighbour", "for-tuple-neighbour", "other-attribute"],
 )
 def test_a_name_unpacked_beside_a_skip_is_not_a_skip(trees: tuple[Path, Path], imports: str, call: str) -> None:
     """Unpacking pairs targets and values by position, and an attribute alias binds only that attribute."""
