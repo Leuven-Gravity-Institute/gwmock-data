@@ -1531,6 +1531,7 @@ SKIP_OFF = '        pytest.skip("off")\n'
         ("from pytest import fixture as fx\n", '@fx\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
         ("", 'def wrap(f):\n    return f\n\n\n@wrap\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
         ("", '@pytest.hookimpl\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        ("", 'DECORATORS = [print]\n\n\n@DECORATORS[0]\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
         (
             "",
             "class TestNew:\n    def __init__(self):\n        pass\n\n    def test_off(self):\n" + SKIP_OFF,
@@ -1573,6 +1574,7 @@ SKIP_OFF = '        pytest.skip("off")\n'
         "aliased-fixture",
         "other-decorator",
         "hookimpl",
+        "subscript-decorator",
         "own-init",
         "own-new",
         "inherited-init",
