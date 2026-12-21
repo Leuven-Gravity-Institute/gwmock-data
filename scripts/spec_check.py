@@ -45,10 +45,12 @@ Items, by kind:
 ``raises-replaced: <file>``
     A test file under the test directories has a place that may replace ``pytest.raises`` or
     ``pytest.warns`` at run time, which reaches every test that runs after it, and is new or has
-    its code changed (not only its formatting or comments): what a replacement puts in place, and
-    when it runs, may be set anywhere in the file. The places are found by their shape, whatever
-    object they reach the helper through: an assignment to or ``del`` of any attribute named
-    ``raises`` or ``warns`` (``pytest.raises = ...``, ``pt.raises``,
+    its code changed (not only its formatting or comments), or imports a module under the test or
+    source directories, directly or through others, that is new or changed: what a replacement
+    puts in place, and when it runs, may be set in any of them. A module is matched by its file
+    name (a package by its directory), which can only report more. The places are found by their
+    shape, whatever object they reach the helper through: an assignment to or ``del`` of any
+    attribute named ``raises`` or ``warns`` (``pytest.raises = ...``, ``pt.raises``,
     ``sys.modules["pytest"].raises``), and ``"pytest"``, ``"raises"``, ``"warns"``,
     ``"pytest.raises"`` or ``"pytest.warns"`` written as a call's argument, by keyword or not
     (``setattr``, ``monkeypatch.setattr``, ``mock.patch``, ``importlib.import_module``, under any
@@ -56,8 +58,8 @@ Items, by kind:
     ``warns``), as a dict key (``patch.dict(sys.modules, {"pytest": ...})``) or as the key of an
     assigned or deleted subscript (``sys.modules["pytest"] = ...``). Being read by shape, it is
     also reported for code that replaces nothing, such as test data ``{"pytest": 1}``; declare it
-    then. A name built at run time (``"rai" + "ses"``), a value the replacement takes from another
-    file, and a replacement made outside the test directories, are not seen.
+    then. A name built at run time (``"rai" + "ses"``), a module loaded other than by an import
+    statement, and a replacement made outside the test directories, are not seen.
 ``cases-removed: <file>::<test>``
     A ``pytest.mark.parametrize`` list of a test (positional or ``argvalues=``) has fewer cases.
 ``skip-added: <file>::<function>``
@@ -195,7 +197,7 @@ import sys
 import tokenize
 import tomllib
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 DEFAULT_CONFIG: dict[str, object] = {
     "src": ["src"],
@@ -764,6 +766,22 @@ _REPLACED_TEXT = frozenset({"pytest", "raises", "warns", "pytest.raises", "pytes
 
 #: The builtins that only read an attribute: a call to one, where the file never binds the name, is no site.
 _READERS = frozenset({"getattr", "hasattr"})
+_BUILTINS = frozenset({"builtins", "__builtins__"})
+
+
+def _names(tree: ast.AST) -> set[str]:
+    """Every name, attribute, imported name and string constant written in *tree*."""
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            names.add(node.attr)
+        elif isinstance(node, ast.alias):
+            names.update(node.name.split("."))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            names.add(node.value)
+    return names
 
 
 def replacement_sites(tree: ast.Module) -> int:
@@ -777,10 +795,12 @@ def replacement_sites(tree: ast.Module) -> int:
     ``import_module``, under any name and passed by keyword or not), as a dict key
     (``patch.dict(sys.modules, {"pytest": ...})``) or as the key of an assigned or deleted
     subscript (``sys.modules["pytest"] = ...``). Not a site: a call to the builtin ``getattr`` or
-    ``hasattr`` (a name the file binds is no builtin), and the ``match=`` of a call to ``raises``
-    or ``warns``.
+    ``hasattr`` (a name the file binds is no builtin, and neither is any name in a file that
+    names ``builtins``), and the ``match=`` of a call to ``raises`` or ``warns``.
     """
     bound = {name for names in _Bindings(tree).sites.values() for name in names}
+    if _BUILTINS & _names(tree):  # the file may change what the builtins do
+        bound |= _READERS
 
     def text(node: ast.AST | None) -> bool:
         return isinstance(node, ast.Constant) and node.value in _REPLACED_TEXT
@@ -1615,6 +1635,53 @@ def _changed_hooks(label: str, before: dict[str, _Function], after: dict[str, _F
     }
 
 
+def _imported_modules(tree: ast.Module) -> set[str]:
+    """Every name an import in *tree* may load a module by: each part of its path, and each name taken."""
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(part for alias in node.names for part in alias.name.split("."))
+        elif isinstance(node, ast.ImportFrom):
+            names.update((node.module or "").split("."))
+            names.update(alias.name for alias in node.names)
+    return names - {""}
+
+
+def _replacement_items(base: Path, head: Path, tests: list[str], sources: list[str]) -> set[str]:
+    """The test files that may replace pytest.raises or pytest.warns and are new or changed.
+
+    A file counts as changed when its code does, or that of a module under the test or source
+    directories it imports, directly or through others: what a replacement puts in place, and when
+    it runs, may be set in either. A module is matched by its file name (a package by its
+    directory), so two of the same name are not told apart: that can only report more.
+    """
+    head_files = _python_files(head, [*tests, *sources])
+    base_files = _python_files(base, [*tests, *sources])
+    trees = {label: _parse(path, label) for label, path in head_files.items()}
+    changed = {
+        label
+        for label, tree in trees.items()
+        if label not in base_files or ast.unparse(tree) != ast.unparse(_parse(base_files[label], label))
+    }
+    modules: dict[str, set[str]] = {}
+    for label in head_files:
+        path = PurePosixPath(label)
+        modules.setdefault(path.parent.name if path.stem == "__init__" else path.stem, set()).add(label)
+    items = set()
+    for label in _python_files(head, tests):
+        if not replacement_sites(trees[label]):
+            continue
+        reached, queue = {label}, [label]
+        while queue:
+            for name in _imported_modules(trees[queue.pop()]):
+                for module in modules.get(name, set()) - reached:
+                    reached.add(module)
+                    queue.append(module)
+        if reached & changed:
+            items.add(f"raises-replaced: {label}")
+    return items
+
+
 def _test_items(base: Path, head: Path, directories: list[str]) -> set[str]:
     items: set[str] = set()
     head_tests = _python_files(head, directories)
@@ -1626,14 +1693,6 @@ def _test_items(base: Path, head: Path, directories: list[str]) -> set[str]:
         {name for tree in trees for name in spread_names(tree)},
         {name for tree in trees for name in imported_spread_names(tree)},
     )
-    # A file that may replace pytest.raises or pytest.warns, new or with its code changed: a replacement
-    # reaches every test, and what it puts in place may be bound anywhere in the file.
-    code = [ast.unparse(tree) for tree in trees]
-    known = dict(zip(base_tests, code[len(head_tests) :], strict=True))
-    count = len(head_tests)
-    for label, tree, written in zip(head_tests, trees[:count], code[:count], strict=True):
-        if written != known.get(label) and replacement_sites(tree):
-            items.add(f"raises-replaced: {label}")
     for label, base_path in base_tests.items():
         base_scan = scan_tests(base_path, label, spread)
         if label not in head_tests:  # the whole file is gone: name what it held
@@ -1873,6 +1932,7 @@ def _lowered(before: object, after: object) -> bool:
 def find_items(base: Path, head: Path, config: dict) -> list[str]:
     """Every way the code under test weakens the checks of the base branch, as sorted item strings."""
     items = _test_items(base, head, config["tests"])
+    items |= _replacement_items(base, head, config["tests"], config["src"])
     items |= _suppression_items(base, head, config["src"])
     items |= _setting_items(base, head, config)
     items |= _checker_items(base, head, config["checkers"])

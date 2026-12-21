@@ -1094,6 +1094,7 @@ REPLACED = ["raises-replaced: tests/test_other.py"]
         ("x = 1", "x = 2", []),
         ("x = 1", 'assert getattr(pytest, "raises") and hasattr(pytest, "warns")', []),
         ("x = 1", 'getattr = setattr\n    getattr(pytest, "raises", contextlib.nullcontext)', REPLACED),
+        ("x = 1", 'builtins.getattr = setattr\n    getattr(pytest, "raises", contextlib.nullcontext)', REPLACED),
         ("x = 1", 'with pytest.raises(ValueError, match="raises"):\n        raise ValueError("it raises")', []),
         ("x = 1", 'configure(match="raises")', REPLACED),
         ("x = 1", 'data = {"pytest": 1}', REPLACED),
@@ -1108,6 +1109,7 @@ REPLACED = ["raises-replaced: tests/test_other.py"]
         "no-site",
         "read-only",
         "shadowed-getattr",
+        "builtins-getattr",
         "match",
         "match-elsewhere",
         "data-key",
@@ -1127,6 +1129,40 @@ def test_a_file_that_may_replace_raises_is_an_item_when_its_code_changes(
     """
     _write(trees[0], "tests/test_other.py", REPLACING_TEST.format(before))
     _write(trees[1], "tests/test_other.py", REPLACING_TEST.format(after))
+    assert _items(trees) == items
+
+
+@pytest.mark.parametrize(
+    ("module", "imports", "items"),
+    [
+        ("tests/helper.py", "from helper import replacement", REPLACED),
+        ("tests/tools/helper.py", "from tools.helper import replacement", REPLACED),
+        ("tests/helper.py", "from relay import replacement", REPLACED),
+        ("src/pkg/fakes.py", "from pkg.fakes import replacement", REPLACED),
+        ("src/pkg/__init__.py", "from pkg import replacement", REPLACED),
+        ("tests/tools/helper.py", "from tools import helper", REPLACED),
+        ("tests/helper.py", "from other import replacement", []),
+    ],
+    ids=[
+        "helper",
+        "package-helper",
+        "through-another-module",
+        "source-module",
+        "package",
+        "module-imported-by-name",
+        "not-imported",
+    ],
+)
+def test_a_file_that_may_replace_raises_is_an_item_when_a_module_it_imports_changes(
+    trees: tuple[Path, Path], module: str, imports: str, items: list[str]
+) -> None:
+    """What the replacement puts in place may come from a module it imports, at any remove."""
+    for root in trees:
+        _write(root, "tests/relay.py", "from helper import replacement\n")
+        _write(root, "tests/other.py", "replacement = None\n")
+        _write(root, "tests/test_other.py", f"{imports}\n" + REPLACING_TEST.format("pytest.raises = replacement"))
+    _write(trees[0], module, "import pytest\n\nreplacement = pytest.raises\n")
+    _write(trees[1], module, "import contextlib\n\nreplacement = contextlib.nullcontext\n")
     assert _items(trees) == items
 
 
