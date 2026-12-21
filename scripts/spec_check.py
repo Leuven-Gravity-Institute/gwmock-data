@@ -21,7 +21,10 @@ Items, by kind:
 ``assert-removed: <file>::<function>``
     A function under the test directories has fewer assertions: ``assert`` statements, calls to
     functions whose name starts with ``assert``, and ``pytest.raises``/``pytest.warns``. Names are
-    followed through the file's imports, so ``from pytest import raises`` counts too. An assertion
+    followed through the file's imports, so ``from pytest import raises`` counts too, and through
+    aliases such as ``catch = pytest.raises``; but a ``raises`` the file also binds another way where
+    the call reads it (``raises = contextlib.nullcontext``, ``def raises``, an argument, another
+    import) does not count, so rebinding it to something that asserts nothing is an item. An assertion
     that holds whatever the code does is not counted, so replacing one with it is an item:
     ``assert True`` or another true constant, a tuple, list, set or dict display with an element
     that is not unpacked (``assert (x, "message")``; ``assert [*values]`` still counts),
@@ -494,6 +497,51 @@ def _symbol_table(source: bytes, label: str) -> symtable.SymbolTable | None:
         return None
 
 
+#: The pytest helpers a ``with`` block asserts through: the call is an assertion.
+_RAISING = (["pytest", "raises"], ["pytest", "warns"])
+
+
+def _raising(meanings: list[list[str]]) -> bool:
+    """Whether every one of *meanings* is ``pytest.raises`` or ``pytest.warns``."""
+    return bool(meanings) and all(meaning[-2:] in _RAISING for meaning in meanings)
+
+
+def _rebound_names(tree: ast.Module, imported: dict[str, list[list[str]]]) -> set[str]:
+    """The names *tree* binds, in any scope, other than by import or as an alias of a raising helper.
+
+    An alias is an assignment of a dotted name every meaning of which (through *imported*) is
+    ``pytest.raises`` or ``pytest.warns``, such as ``raises = pytest.raises``. Anything else that
+    binds a name (an assignment of another value, a ``def`` or ``class``, an argument, a loop,
+    ``with ... as``, ``except ... as`` or ``match`` target, ``:=``, ``del``) can make it stand for
+    something that asserts nothing.
+    """
+    aliases = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets, value = [node.target], node.value
+        else:
+            continue
+        parts = _dotted(value)
+        meanings = [[*bound, *parts[1:]] for bound in imported.get(parts[0], [])] if parts else []
+        if _raising(meanings or ([parts] if parts else [])):
+            aliases |= {id(target) for target in targets if isinstance(target, ast.Name)}
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del) and id(node) not in aliases:
+            names.add(node.id)
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            names.add(node.name)
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, ast.ExceptHandler | ast.MatchAs | ast.MatchStar) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            names.add(node.rest)
+    return names
+
+
 def _assigned_as_global(table: symtable.SymbolTable) -> set[str]:
     """The names a function in *table* declares ``global`` and binds."""
     names = {s.get_name() for s in table.get_symbols() if s.is_declared_global() and s.is_assigned()}
@@ -716,6 +764,7 @@ class _TestScan(ast.NodeVisitor):
         bound: set[str] | None = None,
         table: symtable.SymbolTable | None = None,
         mappings: dict[int, str] | None = None,
+        rebound: set[str] | None = None,
     ) -> None:
         self.functions: dict[str, _Function] = {"<module>": _Function()}
         # The ids of the mappings (``{...}``, comprehensions, ``dict(...)``) that may reach a call
@@ -728,6 +777,8 @@ class _TestScan(ast.NodeVisitor):
         self._bound = (bound or set()) | (_assigned_as_global(table) if table else set())
         self._tables: list[symtable.SymbolTable | None] = [table]
         self._used: set[int] = set()
+        # The names bound other than by import or as an alias of pytest.raises or pytest.warns.
+        self._rebound = rebound or set()
 
     def _resolve(self, node: ast.AST) -> list[list[str]]:
         """Every dotted name *node* may stand for.
@@ -742,6 +793,18 @@ class _TestScan(ast.NodeVisitor):
         if not parts:
             return []
         return [parts, *([*bound, *parts[1:]] for bound in self._imported.get(parts[0], []))]
+
+    def _raises(self, func: ast.AST, names: list[list[str]]) -> bool:
+        """Whether a call of *func*, which may mean *names*, is ``pytest.raises`` or ``pytest.warns``.
+
+        Every meaning the module's imports and aliases give the name must be one of them, and where
+        the call reads the name (by Python's scopes) it must not be bound in any other way: ``raises
+        = contextlib.nullcontext`` or a ``def raises`` makes ``with raises(...)`` assert nothing.
+        """
+        parts = _dotted(func)
+        if not parts or not _raising(names[1:] or names[:1]):
+            return False
+        return not (parts[0] in self._rebound and self._shadowed(parts[0]))
 
     def _judged(self, func: ast.AST, names: list[list[str]]) -> list[list[str]]:
         """The meanings of a called name that may judge it unable to fail.
@@ -887,7 +950,7 @@ class _TestScan(ast.NodeVisitor):
         if self._stack or id(node) in self._mappings:
             function = self._current()
             names = self._resolve(node.func)
-            if any(name[-2:] in (["pytest", "raises"], ["pytest", "warns"]) for name in names) or (
+            if self._raises(node.func, names) or (
                 any(name[-1].startswith("assert") for name in names)
                 and not any(_vacuous_call(name, node) for name in self._judged(node.func, names))
             ):
@@ -950,7 +1013,14 @@ def scan_tests(path: Path, label: str, spread: tuple[set[str], set[tuple[str, st
     # A helper imported under another name is returned from under the name it is defined with.
     mine = {name for module, name in imported if module == path.stem}
     mappings = _passed_mappings(tree, called | mine, mine)
-    scan = _TestScan(_imported_names(tree), _module_bindings(tree), _symbol_table(path.read_bytes(), label), mappings)
+    imported = _imported_names(tree)
+    scan = _TestScan(
+        imported,
+        _module_bindings(tree),
+        _symbol_table(path.read_bytes(), label),
+        mappings,
+        _rebound_names(tree, imported),
+    )
     scan.visit(tree)
     return scan
 

@@ -33,3 +33,7 @@ reason = "The ratchet now fails a run in which pytest exits with a non-zero stat
 [[change]]
 item = "checker-changed: scripts/spec_check.py"
 reason = "A source file renamed or moved, whose baseline entry is lower than that of the file it replaced, is now reported as coverage-lowered: <old> -> <new>. It reports more, never less."
+
+[[change]]
+item = "checker-changed: scripts/spec_check.py"
+reason = "A pytest.raises or pytest.warns call now counts as an assertion only where its name cannot stand for anything else: a name also bound by another import, an assignment of another value, a def, an argument or a local, where the call reads it, makes the call not count. Rebinding raises to something that asserts nothing is therefore reported as assert-removed. It reports less only where the base branch already bound the name that way, when the call asserted nothing there either."

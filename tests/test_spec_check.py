@@ -968,6 +968,50 @@ def test_a_removed_raises_imported_by_name_is_an_item(trees: tuple[Path, Path], 
     assert _items(trees) == ["assert-removed: tests/test_r.py::test_r"]
 
 
+RAISES_TEST = "def test_r(f):\n    with raises(ValueError):\n        f()\n"
+
+
+@pytest.mark.parametrize(
+    ("head", "test"),
+    [
+        ("raises = contextlib.nullcontext", RAISES_TEST),
+        ("raises = lambda *args: contextlib.nullcontext()", RAISES_TEST),
+        ("def raises(*args):\n    return contextlib.nullcontext()", RAISES_TEST),
+        ("from contextlib import nullcontext as raises", RAISES_TEST),
+        ("", RAISES_TEST.replace("(f):\n", "(f):\n    raises = contextlib.nullcontext\n")),
+        ("", RAISES_TEST.replace("(f)", "(f, raises)")),
+        ("pytest = contextlib", RAISES_TEST.replace("raises(", "pytest.raises(")),
+    ],
+    ids=["assigned", "lambda", "def", "imported-over", "local", "argument", "module-replaced"],
+)
+def test_a_raises_rebound_to_something_that_asserts_nothing_is_an_item(
+    trees: tuple[Path, Path], head: str, test: str
+) -> None:
+    """``with raises(...)`` counts only where the name cannot be anything but pytest's helper."""
+    imports = "import contextlib\n\nimport pytest\nfrom pytest import raises\n"
+    _write(trees[0], "tests/test_r.py", f"{imports}\n\n{RAISES_TEST}")
+    _write(trees[1], "tests/test_r.py", f"{imports}{head}\n\n\n{test}")
+    assert _items(trees) == ["assert-removed: tests/test_r.py::test_r"]
+
+
+@pytest.mark.parametrize(
+    ("head", "test"),
+    [
+        ("", RAISES_TEST),
+        ("catch = pytest.raises\nraises = catch", RAISES_TEST),
+        ("", RAISES_TEST.replace("(f):\n", "(f):\n    raises = pytest.raises\n")),
+        ("", RAISES_TEST + "\n\ndef test_s(raises):\n    assert raises\n"),
+    ],
+    ids=["imported", "alias-chain", "local-alias", "argument-elsewhere"],
+)
+def test_a_raises_that_stays_pytest_s_is_still_counted(trees: tuple[Path, Path], head: str, test: str) -> None:
+    """An alias of ``pytest.raises``, or the name bound only in another function, keeps the assertion."""
+    imports = "import contextlib\n\nimport pytest\nfrom pytest import raises\n"
+    _write(trees[0], "tests/test_r.py", f"{imports}\n\n{RAISES_TEST}")
+    _write(trees[1], "tests/test_r.py", f"{imports}{head}\n\n\n{test}")
+    assert [item for item in _items(trees) if item.startswith("assert-removed")] == []
+
+
 @pytest.mark.parametrize(
     ("cases", "items"),
     [("[1, 2]", ["cases-removed: tests/test_grid.py::test_grid"]), ("[1, 2, 3, 4]", [])],
