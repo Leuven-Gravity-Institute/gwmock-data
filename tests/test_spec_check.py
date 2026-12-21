@@ -664,16 +664,45 @@ def test_a_tolerance_in_a_mapping_returned_from_another_file_is_compared(
     assert _items(trees) == [f"tolerance-loosened: {where} rtol"]
 
 
-def test_a_tolerance_in_a_helper_s_mapping_in_the_same_file_is_compared(trees: tuple[Path, Path]) -> None:
+@pytest.mark.parametrize(
+    ("helper", "where"),
+    [("def make():\n    return {}", "make"), ("make = lambda: {}", "<module>")],
+    ids=["function", "lambda"],
+)
+def test_a_tolerance_in_a_helper_s_mapping_in_the_same_file_is_compared(
+    trees: tuple[Path, Path], helper: str, where: str
+) -> None:
     """A helper whose mapping a test passes as ``**make()`` is followed."""
     for root, value in zip(trees, ("{}", '{"rtol": 1e-3}'), strict=True):
         _write(
             root,
             "tests/test_two.py",
-            f"import numpy as np\n\n\ndef make():\n    return {value}\n\n\n"
+            "import numpy as np\n\n\n" + helper.replace("{}", value) + "\n\n\n"
             "def test_two(x, y):\n    assert np.allclose(x, y, atol=0.0, **make())\n",
         )
-    assert _items(trees) == ["tolerance-loosened: tests/test_two.py::make rtol"]
+    assert _items(trees) == [f"tolerance-loosened: tests/test_two.py::{where} rtol"]
+
+
+@pytest.mark.parametrize(
+    ("imports", "items"),
+    [
+        ("from helpers import OPTS", ["tolerance-loosened: tests/helpers.py::<module> rtol"]),
+        ("OPTS = {}", []),
+    ],
+    ids=["imported", "same-name-in-another-file"],
+)
+def test_a_module_s_mapping_is_followed_where_another_file_imports_and_passes_it(
+    trees: tuple[Path, Path], imports: str, items: list[str]
+) -> None:
+    """A module-level mapping another file passes as ``**name`` counts only when that file imports it."""
+    for root, value in zip(trees, ("1e-9", "1e-3"), strict=True):
+        _write(root, "tests/helpers.py", f'OPTS = {{"rtol": {value}}}\n')
+        _write(
+            root,
+            "tests/test_two.py",
+            f"import numpy as np\n\n{imports}\n\n\ndef test_two(x, y):\n    assert np.allclose(x, y, **OPTS)\n",
+        )
+    assert _items(trees) == items
 
 
 @pytest.mark.parametrize(

@@ -77,8 +77,8 @@ Items, by kind:
     reach a call as ``**mapping`` is followed like a call to a function whose default is not known:
     a tolerance key it gains, raises or drops is an item, and so is a key it computes. It may reach
     one when written there, bound to a name the same function passes as ``**name`` (at module
-    level, a name any test file passes so), or returned by a function or fixture any test file
-    passes as ``**name`` or ``**name()``. Other mappings are data and are not followed. A tolerance
+    level, a name the module passes so, or a test file imports and passes so), or returned by a
+    function, lambda or fixture any test file passes as ``**name`` or ``**name()``. Other mappings are data and are not followed. A tolerance
     passed by position, a mapping bound to an attribute or by unpacking, or one changed in place
     (``opts["rtol"] = ...``, ``opts.update(...)``), is not followed.
 ``suppression-added: <file>``
@@ -632,15 +632,27 @@ def spread_names(tree: ast.AST) -> set[str]:
     return names
 
 
-def _passed_mappings(tree: ast.Module, elsewhere: set[str]) -> set[int]:
+def imported_spread_names(tree: ast.AST) -> set[str]:
+    """The names *tree* imports from another module (as they are named there) and passes as ``**name``."""
+    spread = spread_names(tree)
+    return {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+        if (alias.asname or alias.name) in spread
+    }
+
+
+def _passed_mappings(tree: ast.Module, called: set[str], imported: set[str]) -> set[int]:
     """The ids of the mappings in *tree* that may reach a call as ``**mapping``.
 
     A mapping is a ``{...}`` literal, a dict comprehension or a ``dict(...)`` call. It may reach a
     call when it is written there as ``**mapping``; when a function binds it to a name that function
-    passes as ``**name``; when the module binds it to a name any test file passes so (*elsewhere*,
-    which a test may import); or when a function returns or yields it whose name any test file
-    passes as ``**name`` or ``**name()`` (a fixture is passed by its name). A name bound in one
-    function and passed in another is not followed.
+    passes as ``**name``; when the module binds it to a name the module passes so, or that a test file
+    imports and passes so (*imported*); or when a function, or a lambda bound to a name, returns or
+    yields it whose name any test file passes as ``**name`` or ``**name()`` (*called*: a fixture is
+    passed by its name). A name bound in one function and passed in another is not followed.
     """
     found: list[ast.expr | None] = []
 
@@ -649,16 +661,19 @@ def _passed_mappings(tree: ast.Module, elsewhere: set[str]) -> set[int]:
             found.extend(k.value for k in node.keywords if k.arg is None)
         elif isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            if any(isinstance(t, ast.Name) and t.id in passed for t in targets):
+            names = {t.id for t in targets if isinstance(t, ast.Name)}
+            if names & passed:
                 found.append(node.value)
+            if isinstance(node.value, ast.Lambda) and names & called:
+                found.append(node.value.body)
         elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
-            if not isinstance(node, ast.Lambda) and node.name in elsewhere:
+            if not isinstance(node, ast.Lambda) and node.name in called:
                 found.extend(n.value for n in ast.walk(node) if isinstance(n, ast.Return | ast.Yield))
             passed = spread_names(node)
         for child in ast.iter_child_nodes(node):
             visit(child, passed)
 
-    visit(tree, elsewhere | spread_names(tree))
+    visit(tree, imported | spread_names(tree))
     return {
         id(value)
         for value in found
@@ -892,10 +907,14 @@ class _TestScan(ast.NodeVisitor):
                 self._current().tolerances.setdefault(target.id, []).append(("", _number(value)))
 
 
-def scan_tests(path: Path, label: str, spread: set[str] | None = None) -> _TestScan:
-    """Scan one Python file under the test directories; *spread*: what any of them passes as ``**name``."""
+def scan_tests(path: Path, label: str, spread: tuple[set[str], set[str]] | None = None) -> _TestScan:
+    """Scan one Python file under the test directories.
+
+    *spread*: the names any of them passes as ``**name`` or ``**name()``, and those of them it
+    imported from another module (see _passed_mappings).
+    """
     tree = _parse(path, label)
-    mappings = _passed_mappings(tree, spread or set())
+    mappings = _passed_mappings(tree, *(spread or (set(), set())))
     scan = _TestScan(_imported_names(tree), _module_bindings(tree), _symbol_table(path.read_bytes(), label), mappings)
     scan.visit(tree)
     return scan
@@ -1217,11 +1236,13 @@ def _test_items(base: Path, head: Path, directories: list[str]) -> set[str]:
     items: set[str] = set()
     head_tests = _python_files(head, directories)
     base_tests = _python_files(base, directories)
-    # The names any test file passes as ``**name``, on either side: a fixture or helper defined in one
-    # file may be passed in another.
-    spread = {
-        name for label, path in [*head_tests.items(), *base_tests.items()] for name in spread_names(_parse(path, label))
-    }
+    # The names any test file passes as ``**name``, on either side, and those it imported: a fixture or
+    # helper defined in one file may be passed in another.
+    trees = [_parse(path, label) for label, path in [*head_tests.items(), *base_tests.items()]]
+    spread = (
+        {name for tree in trees for name in spread_names(tree)},
+        {name for tree in trees for name in imported_spread_names(tree)},
+    )
     for label, base_path in base_tests.items():
         base_scan = scan_tests(base_path, label, spread)
         if label not in head_tests:  # the whole file is gone: name what it held
