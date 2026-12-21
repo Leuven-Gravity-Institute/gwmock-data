@@ -708,6 +708,55 @@ def test_a_module_s_mapping_is_followed_where_another_file_imports_and_passes_it
     assert _items(trees) == items
 
 
+def test_a_module_s_dict_call_another_file_imports_and_passes_is_compared(trees: tuple[Path, Path]) -> None:
+    """A module-level ``dict(...)`` is followed like a module-level ``{...}``."""
+    for root, value in zip(trees, ("1e-9", "1e-3"), strict=True):
+        _write(root, "tests/helpers.py", f"OPTS = dict(rtol={value})\n")
+        _write(
+            root,
+            "tests/test_two.py",
+            "import numpy as np\n\nfrom helpers import OPTS\n\n\n"
+            "def test_two(x, y):\n    assert np.allclose(x, y, **OPTS)\n",
+        )
+    assert _items(trees) == ["tolerance-loosened: tests/helpers.py::<module> rtol"]
+
+
+@pytest.mark.parametrize(
+    ("helper", "where"),
+    [("def make():\n    return {}", "make"), ("make = lambda: {}", "<module>")],
+    ids=["function", "lambda"],
+)
+def test_a_helper_imported_under_another_name_is_followed(trees: tuple[Path, Path], helper: str, where: str) -> None:
+    """A helper a test imports as ``options`` and passes as ``**options()`` is followed under its own name."""
+    for root, value in zip(trees, ('{"rtol": 1e-9}', '{"rtol": 1e-3}'), strict=True):
+        _write(root, "tests/helpers.py", helper.replace("{}", value) + "\n")
+        _write(
+            root,
+            "tests/test_two.py",
+            "import numpy as np\n\nfrom helpers import make as options\n\n\n"
+            "def test_two(x, y):\n    assert np.allclose(x, y, **options())\n",
+        )
+    assert _items(trees) == [f"tolerance-loosened: tests/helpers.py::{where} rtol"]
+
+
+@pytest.mark.parametrize(
+    ("head", "items"),
+    [
+        (('strict = {"rtol": 1e-3}', 'loose = {"rtol": 1e-9}'), ["rtol"]),
+        (('loose = {"rtol": 1e-3}', 'strict = {"rtol": 1e-9}'), []),
+    ],
+    ids=["values-swapped", "lines-swapped"],
+)
+def test_mappings_bound_to_different_names_are_not_taken_for_each_other(
+    trees: tuple[Path, Path], head: tuple[str, str], items: list[str]
+) -> None:
+    """Swapping the tolerances of two bound mappings loosens the one that gets the larger value."""
+    calls = "    assert np.allclose(x, y, **strict)\n    assert np.allclose(a, b, **loose)\n"
+    base = '    strict = {"rtol": 1e-9}\n    loose = {"rtol": 1e-3}\n'
+    found = _added_keyword(trees, base + calls, "".join(f"    {line}\n" for line in head) + calls)
+    assert found == [f"tolerance-loosened: tests/test_two.py::test_two {key}" for key in items]
+
+
 @pytest.mark.parametrize(
     "text",
     [

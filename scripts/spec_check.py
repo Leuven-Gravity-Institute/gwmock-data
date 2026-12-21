@@ -79,9 +79,13 @@ Items, by kind:
     one when written there, bound to a name the same function passes as ``**name`` (at module
     level, a name the module passes so, or a test file imports from it, by name or ``*``, and passes
     so), or returned by a function, lambda or fixture any test file passes as ``**name`` or
-    ``**name()``. Other mappings are data and are not followed. A tolerance passed by position, a
-    mapping bound to an attribute or by unpacking, or one changed in place (``opts["rtol"] = ...``,
-    ``opts.update(...)``), is not followed.
+    ``**name()`` (or imports under another name and passes so). Mappings bound to different names
+    are compared separately. The keys of other mappings are data and are not followed, though a
+    tolerance keyword passed to ``dict(...)`` is compared like any call's. A tolerance passed by
+    position, a mapping bound to an attribute or by unpacking, or one changed in place
+    (``opts["rtol"] = ...``, ``opts.update(...)``), is not followed. An import is matched to a
+    module by its file name, so two modules of the same name in different directories are not told
+    apart: that can only report a mapping that is not passed, never hide one.
 ``suppression-added: <file>``
     A source file has more ``# type: ignore``, ``# pyright: ignore``, ``# noqa`` or
     ``# pragma: no cover`` / ``no branch`` suppressions of any one kind and rule code (one removed
@@ -652,8 +656,8 @@ def imported_spread_names(tree: ast.AST) -> set[tuple[str, str]]:
     return found
 
 
-def _passed_mappings(tree: ast.Module, called: set[str], imported: set[str]) -> set[int]:
-    """The ids of the mappings in *tree* that may reach a call as ``**mapping``.
+def _passed_mappings(tree: ast.Module, called: set[str], imported: set[str]) -> dict[int, str]:
+    """The mappings in *tree* that may reach a call as ``**mapping``: their ids, each with its name.
 
     A mapping is a ``{...}`` literal, a dict comprehension or a ``dict(...)`` call. It may reach a
     call when it is written there as ``**mapping``; when a function binds it to a name that function
@@ -661,30 +665,34 @@ def _passed_mappings(tree: ast.Module, called: set[str], imported: set[str]) -> 
     imports from this module (by name or ``*``) and passes so (*imported*); or when a function, or a lambda bound to a name, returns or
     yields it whose name any test file passes as ``**name`` or ``**name()`` (*called*: a fixture is
     passed by its name). A name bound in one function and passed in another is not followed.
+
+    The name is the one it is bound to or returned from (empty where it is written at the call), so
+    that two mappings bound to different names are never taken for each other.
     """
-    found: list[ast.expr | None] = []
+    found: list[tuple[str, ast.expr | None]] = []
 
     def visit(node: ast.AST, passed: set[str]) -> None:
         if isinstance(node, ast.Call):
-            found.extend(k.value for k in node.keywords if k.arg is None)
+            found.extend(("", k.value) for k in node.keywords if k.arg is None)
         elif isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             names = {t.id for t in targets if isinstance(t, ast.Name)}
+            label = ", ".join(sorted(names))
             if names & passed:
-                found.append(node.value)
+                found.append((label, node.value))
             if isinstance(node.value, ast.Lambda) and names & called:
-                found.append(node.value.body)
+                found.append((label, node.value.body))
         elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
             if not isinstance(node, ast.Lambda) and node.name in called:
-                found.extend(n.value for n in ast.walk(node) if isinstance(n, ast.Return | ast.Yield))
+                found.extend((node.name, n.value) for n in ast.walk(node) if isinstance(n, ast.Return | ast.Yield))
             passed = spread_names(node)
         for child in ast.iter_child_nodes(node):
             visit(child, passed)
 
     visit(tree, imported | spread_names(tree))
     return {
-        id(value)
-        for value in found
+        id(value): label
+        for label, value in found
         if isinstance(value, ast.Dict | ast.DictComp) or (isinstance(value, ast.Call) and _builds_dict(value))
     }
 
@@ -697,12 +705,12 @@ class _TestScan(ast.NodeVisitor):
         imported: dict[str, list[list[str]]] | None = None,
         bound: set[str] | None = None,
         table: symtable.SymbolTable | None = None,
-        mappings: set[int] | None = None,
+        mappings: dict[int, str] | None = None,
     ) -> None:
         self.functions: dict[str, _Function] = {"<module>": _Function()}
         # The ids of the mappings (``{...}``, comprehensions, ``dict(...)``) that may reach a call
-        # as ``**mapping``: see _passed_mappings.
-        self._mappings = mappings or set()
+        # as ``**mapping``, each with the name it is bound to: see _passed_mappings.
+        self._mappings = mappings or {}
         self._stack: list[str] = []
         self._imported = imported or {}
         # The names the module binds other than by import, and Python's own scopes from the module's
@@ -832,7 +840,7 @@ class _TestScan(ast.NodeVisitor):
 
     def visit_DictComp(self, node: ast.DictComp) -> None:
         if id(node) in self._mappings:
-            self._current().record("{}", "{}", {}, [node], {})
+            self._current().record(self._mapping(node, "{}"), "{}", {}, [node], {})
         self._nested(node)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -859,8 +867,14 @@ class _TestScan(ast.NodeVisitor):
         if any(name[-1] in _SKIPS and name[0] in _ROOTS for name in names):
             self._current().skips += 1
 
+    def _mapping(self, node: ast.expr, form: str) -> str:
+        """The form a followed mapping is recorded in: *form*, after the name it is bound to."""
+        label = self._mappings.get(id(node), "")
+        return f"{label} = {form}" if label else form
+
     def visit_Call(self, node: ast.Call) -> None:
-        if self._stack:
+        # A ``dict(...)`` that reaches a call is followed at module level too, like ``{...}``.
+        if self._stack or id(node) in self._mappings:
             function = self._current()
             names = self._resolve(node.func)
             if any(name[-2:] in (["pytest", "raises"], ["pytest", "warns"]) for name in names) or (
@@ -871,7 +885,7 @@ class _TestScan(ast.NodeVisitor):
             tolerances = [k for k in node.keywords if k.arg in _TOLERANCE_KEYWORDS]
             bare = ast.Call(node.func, node.args, [k for k in node.keywords if k not in tolerances])
             function.record(
-                ast.unparse(bare),
+                self._mapping(node, ast.unparse(bare)),
                 ast.unparse(node.func),
                 {str(k.arg): k.value for k in tolerances},
                 [k.value for k in node.keywords if k.arg is None],
@@ -897,7 +911,7 @@ class _TestScan(ast.NodeVisitor):
                 else:
                     rest.append((key, value))
             bare = ast.Dict([k for k, _ in rest], [v for _, v in rest])
-            self._current().record(ast.unparse(bare), "{}", named, spread, {})
+            self._current().record(self._mapping(node, ast.unparse(bare)), "{}", named, spread, {})
         self.generic_visit(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
@@ -923,7 +937,9 @@ def scan_tests(path: Path, label: str, spread: tuple[set[str], set[tuple[str, st
     """
     tree = _parse(path, label)
     called, imported = spread or (set(), set())
-    mappings = _passed_mappings(tree, called, {name for module, name in imported if module == path.stem})
+    # A helper imported under another name is returned from under the name it is defined with.
+    mine = {name for module, name in imported if module == path.stem}
+    mappings = _passed_mappings(tree, called | mine, mine)
     scan = _TestScan(_imported_names(tree), _module_bindings(tree), _symbol_table(path.read_bytes(), label), mappings)
     scan.visit(tree)
     return scan

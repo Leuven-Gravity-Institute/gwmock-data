@@ -195,9 +195,16 @@ submitting a pull request—this guide will help you get started.
     from the functions above. A tolerance key added to, raised in or dropped from a mapping that
     reaches a call as `**opts` (bound to a name the same function passes that way, a module-level
     name imported from that module, by name or `*`, and passed that way, or returned by a fixture
-    or helper a test passes as `**name` or `**name()`) is reported too, and so is a computed key; a
-    mapping that is only data is not followed. Declare such an item, giving the value it
-    replaces, when it is no looser.
+    or helper a test passes as `**name` or `**name()`, under its own name or an imported alias) is
+    reported too, and so is a computed key. The keys of a mapping that is only data are not
+    followed, though a tolerance keyword passed to `dict(...)` is compared like any call's. Declare
+    such an item, giving the value it replaces, when it is no looser.
+
+    The check cannot see every route a tolerance takes, so do not rely on it to report these: a
+    tolerance passed by position; a mapping bound to an attribute (`self.opts`, `helpers.OPTS`) or
+    by unpacking (`opts, other = ...`); a mapping changed in place (`opts["rtol"] = 1e-3`,
+    `opts.update(...)`). Two test modules with the same file name in different directories are
+    not told apart, which can only report a mapping that is not passed.
 
     To see the items of your branch before you push, with `main` merged into it:
 
