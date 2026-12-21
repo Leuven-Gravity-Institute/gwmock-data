@@ -1623,6 +1623,17 @@ SKIP_OFF = '        pytest.skip("off")\n'
             "test_off",
         ),
         ("from .pytest import mark\n", '@mark.slow\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        (
+            "",
+            "class Base:\n    pass\n\n\ndef rebind():\n    global Base\n    Base = dict\n\n\n"
+            "class TestNew(Base):\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "from tests.helpers import *\n",
+            "class TestNew(object):\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
     ],
     ids=[
         "autouse-fixture",
@@ -1652,6 +1663,8 @@ SKIP_OFF = '        pytest.skip("off")\n'
         "star-import-of-another-module",
         "a-mark-and-a-fixture",
         "relative-import",
+        "base-declared-global",
+        "object-beside-a-star-import-of-another-module",
     ],
 )
 def test_a_skip_in_an_added_test_pytest_may_not_collect_is_an_item(
