@@ -1521,6 +1521,7 @@ def test_a_skip_in_an_added_test_class_is_not_an_item(trees: tuple[Path, Path]) 
 
 
 SKIP_OFF = '        pytest.skip("off")\n'
+INNER_OFF = 'class TestOuter:\n    class TestInner:\n        def test_off(self):\n            pytest.skip("off")\n'
 
 
 @pytest.mark.parametrize(
@@ -1604,7 +1605,7 @@ SKIP_OFF = '        pytest.skip("off")\n'
         ),
         (
             "from pytest import mark\n",
-            'def rebind():\n    global mark\n    mark = None\n\n\n@mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            'def rebind():\n    global mark\n    mark = None\n\n\nrebind()\n\n\n@mark.slow\ndef test_off():\n    pytest.skip("off")\n',
             "test_off",
         ),
         (
@@ -1625,7 +1626,7 @@ SKIP_OFF = '        pytest.skip("off")\n'
         ("from .pytest import mark\n", '@mark.slow\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
         (
             "",
-            "class Base:\n    pass\n\n\ndef rebind():\n    global Base\n    Base = dict\n\n\n"
+            "class Base:\n    pass\n\n\ndef rebind():\n    global Base\n    Base = dict\n\n\nrebind()\n\n\n"
             "class TestNew(Base):\n    def test_off(self):\n" + SKIP_OFF,
             "TestNew.test_off",
         ),
@@ -1707,6 +1708,53 @@ SKIP_OFF = '        pytest.skip("off")\n'
             'module = sys.modules[__name__]\nmodule.mark = pytest.fixture(autouse=True)\n\n\n@mark\ndef test_off():\n    pytest.skip("off")\n',
             "test_off",
         ),
+        (
+            "import sys\nfrom pytest import mark\n",
+            "class Helper:\n    def go(self):\n"
+            + '        setattr(sys.modules[__name__], "mark", pytest.fixture(autouse=True))\n\n\n'
+            + 'Helper().go()\n\n\n@mark\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "",
+            'class Helper:\n    def go(self):\n        exec("x = 1")\n\n\nif False:\n    object().go()\n\n\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        ("import sys\n", 'getattr(sys, "modules")\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        (
+            "import sys\nfrom pytest import mark\n",
+            'sys._getframe(0).f_globals["mark"] = pytest.fixture(autouse=True)\n\n\n@mark\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        ("", '__builtins__["len"]\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        (
+            "",
+            "class TestNew:\n    def test_off(self):\n"
+            + SKIP_OFF
+            + '\n\ntype.__setattr__(TestNew, "__init__", lambda self: None)\n',
+            "TestNew.test_off",
+        ),
+        ("", 'def helper(run=exec):\n    return run\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        (
+            "",
+            'def helper(run: exec = None):\n    return run\n\n\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "",
+            INNER_OFF + "\n        def __init__(self):\n            pass\n",
+            "TestOuter.TestInner.test_off",
+        ),
+        (
+            "",
+            INNER_OFF + "\n    TestInner.__init__ = lambda self: None\n",
+            "TestOuter.TestInner.test_off",
+        ),
+        ("", INNER_OFF + "\n    TestInner = TestInner\n", "TestOuter.TestInner.test_off"),
+        ("", 'object.__dict__\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        ("import sys\n", 'sys._getframe(0).f_locals\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        ("import sys\n", 'sys._getframe(0).f_builtins\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        ("", 'type.__delattr__\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
     ],
     ids=[
         "autouse-fixture",
@@ -1757,6 +1805,21 @@ SKIP_OFF = '        pytest.skip("off")\n'
         "dunder-import",
         "import-module",
         "module-changed-through-sys-modules",
+        "method-called-on-import",
+        "method-named-on-import",
+        "getattr-of-sys-modules",
+        "frame-globals",
+        "builtins-dictionary",
+        "type-setattr",
+        "exec-as-a-default",
+        "exec-as-an-annotation",
+        "nested-class-with-its-own-init",
+        "nested-class-changed-in-the-outer-body",
+        "nested-class-rebound-in-the-outer-body",
+        "a-dict-read-on-import",
+        "frame-locals",
+        "frame-builtins",
+        "delattr-slot",
     ],
 )
 def test_a_skip_in_an_added_test_pytest_may_not_collect_is_an_item(
@@ -1807,6 +1870,17 @@ def test_a_skip_in_an_added_test_pytest_may_not_collect_is_an_item(
             "import sys\n",
             'def test_off():\n    setattr(sys.modules[__name__], "x", 1)\n    exec("y = 1")\n    pytest.skip("off")\n',
         ),
+        ("", INNER_OFF),
+        (
+            "from pytest import mark\n",
+            'def rebind():\n    global mark\n    mark = None\n\n\n@mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+        ),
+        (
+            "",
+            "class TestNew:\n    def test_off(self):\n" + SKIP_OFF + "\n\ndef configure():\n    TestNew.marker = 1\n",
+        ),
+        ("", 'def again():\n    again()\n\n\nholder = again\n\n\ndef test_off():\n    pytest.skip("off")\n'),
+        ("", 'getattr(pytest, "approx")\n\n\ndef test_off():\n    pytest.skip("off")\n'),
     ],
     ids=[
         "mark",
@@ -1823,6 +1897,11 @@ def test_a_skip_in_an_added_test_pytest_may_not_collect_is_an_item(
         "a-true-test-attribute",
         "annotation-only",
         "run-time-calls-inside-a-test",
+        "nested-plain-class",
+        "global-in-an-uncalled-function",
+        "attribute-stored-in-an-uncalled-function",
+        "recursive-function-named-on-import",
+        "getattr-of-a-harmless-name",
     ],
 )
 def test_a_skip_in_an_added_collected_test_is_not_an_item(trees: tuple[Path, Path], imports: str, added: str) -> None:
