@@ -605,6 +605,35 @@ def test_a_tolerance_added_no_looser_than_the_default_is_not_an_item(
     assert _added_keyword(trees, f"    assert {base}\n", f"    assert {head}\n") == []
 
 
+@pytest.mark.parametrize(
+    ("old", "new", "items"),
+    [
+        ("opts = {}", 'opts = {"rtol": 1e-3}', ["rtol"]),
+        ("opts = dict()", "opts = dict(rtol=1e-3)", ["rtol"]),
+        ('opts = {"rtol": 1e-9}', 'opts = {"rtol": 1e-3}', ["rtol"]),
+        ('opts = {"rtol": 1e-9}', "opts = {}", ["rtol"]),
+        ('opts = {"rtol": 1e-3}', 'opts = {"rtol": 1e-9}', []),
+        ('opts = {"a": 1}', 'opts = {"a": 2, "b": 3}', []),
+    ],
+    ids=["key-added", "keyword-added", "raised", "removed", "lowered", "other-keys"],
+)
+def test_a_tolerance_in_a_mapping_passed_elsewhere_is_compared(
+    trees: tuple[Path, Path], old: str, new: str, items: list[str]
+) -> None:
+    """A mapping bound to a name and passed as ``**opts`` is followed like a call that sets it."""
+    call = "    assert np.allclose(x, y, atol=0.0, **opts)\n"
+    found = _added_keyword(trees, f"    {old}\n{call}", f"    {new}\n{call}")
+    assert found == [f"tolerance-loosened: tests/test_two.py::test_two {key}" for key in items]
+
+
+def test_a_new_call_to_another_function_does_not_take_an_edited_call_s_place(trees: tuple[Path, Path]) -> None:
+    """An edited call is paired with its own function's new call before another tolerance function's."""
+    base = "    assert np.allclose(x, y)\n"
+    head = "    assert np.allclose(x + an_unrelated_long_expression, y, equal_nan=True)\n"
+    head += "    assert np.isclose(x, y, rtol=1e-3).all()\n"
+    assert _added_keyword(trees, base, head) == []
+
+
 def test_an_added_assertion_with_a_tolerance_is_not_an_item(trees: tuple[Path, Path]) -> None:
     """A new call's tolerance replaces nothing, beside a call that keeps passing none."""
     base = "    assert np.allclose(x, y)\n"

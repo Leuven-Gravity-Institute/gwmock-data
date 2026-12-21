@@ -192,8 +192,9 @@ submitting a pull request—this guide will help you get started.
     `np.isclose(x, y, rtol=1e-3).all()`) does not change that. For any other function the check
     does not know the default, so every tolerance it gains is reported. A `**mapping` argument may
     pass any tolerance, so adding, changing or replacing one is reported, and so is dropping one
-    from the functions above. Declare such an item, giving the value it replaces, when it is no
-    looser.
+    from the functions above. A tolerance key added to, raised in or dropped from a `{...}`
+    mapping is reported too, since the mapping may be passed as `**opts` elsewhere. Declare such
+    an item, giving the value it replaces, when it is no looser.
 
     To see the items of your branch before you push, with `main` merged into it:
 

@@ -68,12 +68,15 @@ Items, by kind:
     call's tolerance, so raising its own up to that value is covered by the ``assert-removed``
     item rather than reported separately (CONTRIBUTING.md has an example). A call that passed no
     such argument and gains one (kept, or edited and paired the same way with calls to the same
-    function, where all the functions below count as one) is compared with the default it fell
-    back to: ``rtol`` and ``atol`` of numpy's ``allclose``, ``isclose`` and
+    function first, then with calls to any of the functions below) is compared with the default it
+    fell back to: ``rtol`` and ``atol`` of numpy's ``allclose``, ``isclose`` and
     ``testing.assert_allclose``, ``rel`` and ``abs`` of ``pytest.approx``. For any other function
     the default is not known, so any value it gains is an item. ``**mapping`` arguments may pass
     any tolerance: adding, changing or replacing them is an item, and so is dropping them from one
-    of the functions above. A tolerance passed by position is not followed.
+    of the functions above. A ``{...}`` mapping is followed like a call to a function whose default
+    is not known, so a tolerance key it gains, raises or drops is an item wherever it is passed.
+    A tolerance passed by position, or a mapping changed in place (``opts["rtol"] = ...``), is not
+    followed.
 ``suppression-added: <file>``
     A source file has more ``# type: ignore``, ``# pyright: ignore``, ``# noqa`` or
     ``# pragma: no cover`` / ``no branch`` suppressions of any one kind and rule code (one removed
@@ -302,12 +305,38 @@ class _Function:
         #: Per call, what it may be paired with when edited: ``"tolerance"`` for a function with
         #: known defaults (so a renamed or aliased one still pairs), else the function as written.
         self.callees: dict[str, str] = {}
+        #: Per call, the function as written, so an edited call pairs with its own function first.
+        self.written: dict[str, str] = {}
         #: ``"class"`` or ``"function"`` (the module itself counts as a function).
         self.kind = "function"
         #: Whether it is a pytest hook: named ``pytest_*`` or marked with ``hookimpl``.
         self.hook = False
         #: Its syntax tree, without positions, so a changed hook is told from an unchanged one.
         self.tree = ""
+
+    def record(
+        self,
+        where: str,
+        written: str,
+        named: dict[str, ast.expr],
+        spread: list[ast.expr],
+        defaults: dict[str, float],
+    ) -> None:
+        """Record the tolerances one call to *written*, in the form *where*, sets (or one mapping does).
+
+        *named* are the ones it names; any other it may set through *spread* (``**mapping``
+        arguments, which stand for the value as written) or leaves at the default. A known function
+        (with *defaults*) is followed only for the tolerances it takes, since passing another fails.
+        """
+        self.calls[where] += 1
+        for key, value in named.items():
+            self.tolerances.setdefault(key, []).append((where, _number(value)))
+        mappings = ", ".join("**" + ast.unparse(value) for value in spread)
+        self.callees[where] = "tolerance" if defaults else written
+        self.written[where] = written
+        for key in (defaults.keys() or _TOLERANCE_KEYWORDS) - named.keys():
+            self.implicit.setdefault(key, Counter())[where, mappings] += 1
+            self.defaults[where, key] = defaults.get(key)
 
 
 #: Positional index of the argument values in ``pytest.mark.parametrize(names, values)``.
@@ -751,20 +780,35 @@ class _TestScan(ast.NodeVisitor):
                 function.asserts += 1
             tolerances = [k for k in node.keywords if k.arg in _TOLERANCE_KEYWORDS]
             bare = ast.Call(node.func, node.args, [k for k in node.keywords if k not in tolerances])
-            where = ast.unparse(bare)
-            function.calls[where] += 1
-            if tolerances:
-                for keyword in tolerances:
-                    function.tolerances.setdefault(str(keyword.arg), []).append((where, _number(keyword.value)))
-            # A call with ``**mapping`` may pass any tolerance it does not name: its mappings, as
-            # written, stand for the value. A known function is followed only for the tolerances
-            # it takes, since passing another fails.
-            spread = ", ".join("**" + ast.unparse(k.value) for k in node.keywords if k.arg is None)
-            defaults = _tolerance_defaults(self._judged(node.func, names))
-            function.callees[where] = "tolerance" if defaults else ast.unparse(node.func)
-            for key in (defaults.keys() or _TOLERANCE_KEYWORDS) - {str(k.arg) for k in tolerances}:
-                function.implicit.setdefault(key, Counter())[where, spread] += 1
-                function.defaults[where, key] = defaults.get(key)
+            function.record(
+                ast.unparse(bare),
+                ast.unparse(node.func),
+                {str(k.arg): k.value for k in tolerances},
+                [k.value for k in node.keywords if k.arg is None],
+                _tolerance_defaults(self._judged(node.func, names)),
+            )
+        self.generic_visit(node)
+
+    def visit_Dict(self, node: ast.Dict) -> None:
+        # A mapping that may be passed as ``**mapping`` (bound to a name and passed elsewhere) is
+        # followed like a call to a function whose defaults are not known: a tolerance it gains
+        # by key is an item.
+        named = {
+            key.value: value
+            for key, value in zip(node.keys, node.values, strict=True)
+            if isinstance(key, ast.Constant) and key.value in _TOLERANCE_KEYWORDS
+        }
+        if named:
+            rest = [
+                (key, value)
+                for key, value in zip(node.keys, node.values, strict=True)
+                if not (isinstance(key, ast.Constant) and key.value in _TOLERANCE_KEYWORDS)
+            ]
+            bare: ast.expr = ast.Dict([k for k, _ in rest], [v for _, v in rest])
+        else:
+            bare = node
+        spread = [value for key, value in zip(node.keys, node.values, strict=True) if key is None]
+        self._current().record(ast.unparse(bare), "{}", named, spread, {})
         self.generic_visit(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
@@ -909,15 +953,19 @@ def _gained(before: _Function, after: _Function, key: str) -> bool:
         _, _, left = _settle(base, [v for w, v in head if w == call])
         replacing += [(call, value) for value in left]
     callees = [before.callees.get(w, w) for w, _ in lacking], [after.callees.get(w, w) for w, _ in replacing]
+    written = [before.written.get(w, w) for w, _ in lacking], [after.written.get(w, w) for w, _ in replacing]
+    # A call to the same function as written is paired first; another known tolerance function
+    # only with what is left, so a renamed call still pairs but a new call to another one does not
+    # take the place of an edited call's own new form.
     pairs = sorted(
-        (-difflib.SequenceMatcher(None, b[0], h[0]).ratio(), i, j)
+        (written[0][i] != written[1][j], -difflib.SequenceMatcher(None, b[0], h[0]).ratio(), i, j)
         for i, b in enumerate(lacking)
         for j, h in enumerate(replacing)
         if callees[0][i] == callees[1][j]
     )
     paired_base: set[int] = set()
     paired_head: set[int] = set()
-    for _, i, j in pairs:
+    for _, _, i, j in pairs:
         if i in paired_base or j in paired_head:
             continue
         paired_base.add(i)
