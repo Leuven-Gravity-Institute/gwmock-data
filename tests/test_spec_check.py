@@ -687,15 +687,18 @@ def test_a_tolerance_in_a_helper_s_mapping_in_the_same_file_is_compared(
     ("imports", "items"),
     [
         ("from helpers import OPTS", ["tolerance-loosened: tests/helpers.py::<module> rtol"]),
+        ("from helpers import *", ["tolerance-loosened: tests/helpers.py::<module> rtol"]),
         ("OPTS = {}", []),
+        ("from other import OPTS", []),
     ],
-    ids=["imported", "same-name-in-another-file"],
+    ids=["imported", "star-imported", "same-name-in-another-file", "imported-from-another-module"],
 )
 def test_a_module_s_mapping_is_followed_where_another_file_imports_and_passes_it(
     trees: tuple[Path, Path], imports: str, items: list[str]
 ) -> None:
-    """A module-level mapping another file passes as ``**name`` counts only when that file imports it."""
+    """A module-level mapping another file passes as ``**name`` counts only when it imports it from there."""
     for root, value in zip(trees, ("1e-9", "1e-3"), strict=True):
+        _write(root, "tests/other.py", "OPTS = {}\n")
         _write(root, "tests/helpers.py", f'OPTS = {{"rtol": {value}}}\n')
         _write(
             root,

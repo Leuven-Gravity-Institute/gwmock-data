@@ -77,10 +77,11 @@ Items, by kind:
     reach a call as ``**mapping`` is followed like a call to a function whose default is not known:
     a tolerance key it gains, raises or drops is an item, and so is a key it computes. It may reach
     one when written there, bound to a name the same function passes as ``**name`` (at module
-    level, a name the module passes so, or a test file imports and passes so), or returned by a
-    function, lambda or fixture any test file passes as ``**name`` or ``**name()``. Other mappings are data and are not followed. A tolerance
-    passed by position, a mapping bound to an attribute or by unpacking, or one changed in place
-    (``opts["rtol"] = ...``, ``opts.update(...)``), is not followed.
+    level, a name the module passes so, or a test file imports from it, by name or ``*``, and passes
+    so), or returned by a function, lambda or fixture any test file passes as ``**name`` or
+    ``**name()``. Other mappings are data and are not followed. A tolerance passed by position, a
+    mapping bound to an attribute or by unpacking, or one changed in place (``opts["rtol"] = ...``,
+    ``opts.update(...)``), is not followed.
 ``suppression-added: <file>``
     A source file has more ``# type: ignore``, ``# pyright: ignore``, ``# noqa`` or
     ``# pragma: no cover`` / ``no branch`` suppressions of any one kind and rule code (one removed
@@ -632,16 +633,23 @@ def spread_names(tree: ast.AST) -> set[str]:
     return names
 
 
-def imported_spread_names(tree: ast.AST) -> set[str]:
-    """The names *tree* imports from another module (as they are named there) and passes as ``**name``."""
+def imported_spread_names(tree: ast.AST) -> set[tuple[str, str]]:
+    """What *tree* imports from another module and passes as ``**name``: (module, name as named there).
+
+    The module is the last part of its dotted name, as its file is named; a star import stands for
+    every name *tree* passes so.
+    """
     spread = spread_names(tree)
-    return {
-        alias.name
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom)
-        for alias in node.names
-        if (alias.asname or alias.name) in spread
-    }
+    found: set[tuple[str, str]] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            module = node.module.rpartition(".")[2]
+            for alias in node.names:
+                if alias.name == "*":
+                    found |= {(module, name) for name in spread}
+                elif (alias.asname or alias.name) in spread:
+                    found.add((module, alias.name))
+    return found
 
 
 def _passed_mappings(tree: ast.Module, called: set[str], imported: set[str]) -> set[int]:
@@ -650,7 +658,7 @@ def _passed_mappings(tree: ast.Module, called: set[str], imported: set[str]) -> 
     A mapping is a ``{...}`` literal, a dict comprehension or a ``dict(...)`` call. It may reach a
     call when it is written there as ``**mapping``; when a function binds it to a name that function
     passes as ``**name``; when the module binds it to a name the module passes so, or that a test file
-    imports and passes so (*imported*); or when a function, or a lambda bound to a name, returns or
+    imports from this module (by name or ``*``) and passes so (*imported*); or when a function, or a lambda bound to a name, returns or
     yields it whose name any test file passes as ``**name`` or ``**name()`` (*called*: a fixture is
     passed by its name). A name bound in one function and passed in another is not followed.
     """
@@ -907,14 +915,15 @@ class _TestScan(ast.NodeVisitor):
                 self._current().tolerances.setdefault(target.id, []).append(("", _number(value)))
 
 
-def scan_tests(path: Path, label: str, spread: tuple[set[str], set[str]] | None = None) -> _TestScan:
+def scan_tests(path: Path, label: str, spread: tuple[set[str], set[tuple[str, str]]] | None = None) -> _TestScan:
     """Scan one Python file under the test directories.
 
     *spread*: the names any of them passes as ``**name`` or ``**name()``, and those of them it
-    imported from another module (see _passed_mappings).
+    imported, with the module it imported each from (see _passed_mappings).
     """
     tree = _parse(path, label)
-    mappings = _passed_mappings(tree, *(spread or (set(), set())))
+    called, imported = spread or (set(), set())
+    mappings = _passed_mappings(tree, called, {name for module, name in imported if module == path.stem})
     scan = _TestScan(_imported_names(tree), _module_bindings(tree), _symbol_table(path.read_bytes(), label), mappings)
     scan.visit(tree)
     return scan

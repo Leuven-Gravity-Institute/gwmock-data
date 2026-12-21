@@ -194,10 +194,10 @@ submitting a pull request—this guide will help you get started.
     pass any tolerance, so adding, changing or replacing one is reported, and so is dropping one
     from the functions above. A tolerance key added to, raised in or dropped from a mapping that
     reaches a call as `**opts` (bound to a name the same function passes that way, a module-level
-    name imported and passed that way, or returned by a fixture or helper a test passes as
-    `**name` or `**name()`) is reported too, and so is a computed key; a mapping that is only data
-    is not followed. Declare
-    such an item, giving the value it replaces, when it is no looser.
+    name imported from that module, by name or `*`, and passed that way, or returned by a fixture
+    or helper a test passes as `**name` or `**name()`) is reported too, and so is a computed key; a
+    mapping that is only data is not followed. Declare such an item, giving the value it
+    replaces, when it is no looser.
 
     To see the items of your branch before you push, with `main` merged into it:
 
