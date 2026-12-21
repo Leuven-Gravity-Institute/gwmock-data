@@ -188,9 +188,12 @@ submitting a pull request—this guide will help you get started.
     tolerance (`np.allclose(x, y)` becoming `np.allclose(x, y, rtol=1e-3)`) is compared with that
     default: `rtol=1e-5` and `atol=1e-8` for numpy's `allclose` and `isclose`, `rtol=1e-7` and
     `atol=0` for `numpy.testing.assert_allclose`, and `rel=1e-6` and `abs=1e-12` for
-    `pytest.approx`. For any other function the check does not know the default, so every
-    tolerance it gains is reported, as is a `**mapping` added in its place; declare it, giving
-    the default it replaces, when it is no looser.
+    `pytest.approx`. Renaming the call among these (`np.allclose(x, y)` becoming
+    `np.isclose(x, y, rtol=1e-3).all()`) does not change that. For any other function the check
+    does not know the default, so every tolerance it gains is reported. A `**mapping` argument may
+    pass any tolerance, so adding, changing or replacing one is reported, and so is dropping one
+    from the functions above. Declare such an item, giving the value it replaces, when it is no
+    looser.
 
     To see the items of your branch before you push, with `main` merged into it:
 

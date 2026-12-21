@@ -24,4 +24,4 @@ reason = "The check now reports skips in added helpers, helper modules, nested f
 
 [[change]]
 item = "checker-changed: scripts/spec_check.py"
-reason = "A tolerance keyword added to a call that passed none is now compared with the function's default (numpy allclose, isclose, testing.assert_allclose; pytest.approx), and reported for any other function; it reports more, never less."
+reason = "A tolerance keyword added to a call that passed none is now compared with the function's default (numpy allclose, isclose, testing.assert_allclose; pytest.approx), and reported for any other function; added, changed or dropped **mapping arguments are reported too. It reports more, never less."

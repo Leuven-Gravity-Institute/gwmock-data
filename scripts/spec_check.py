@@ -68,11 +68,12 @@ Items, by kind:
     call's tolerance, so raising its own up to that value is covered by the ``assert-removed``
     item rather than reported separately (CONTRIBUTING.md has an example). A call that passed no
     such argument and gains one (kept, or edited and paired the same way with calls to the same
-    function) is compared with the default it fell back to: ``rtol`` and ``atol`` of numpy's
-    ``allclose``, ``isclose`` and ``testing.assert_allclose``, ``rel`` and ``abs`` of
-    ``pytest.approx``. For any other function the default is not known, so any value it gains is
-    an item, and so is a ``**mapping`` added in place of the argument. A tolerance passed by
-    position is not followed.
+    function, where all the functions below count as one) is compared with the default it fell
+    back to: ``rtol`` and ``atol`` of numpy's ``allclose``, ``isclose`` and
+    ``testing.assert_allclose``, ``rel`` and ``abs`` of ``pytest.approx``. For any other function
+    the default is not known, so any value it gains is an item. ``**mapping`` arguments may pass
+    any tolerance: adding, changing or replacing them is an item, and so is dropping them from one
+    of the functions above. A tolerance passed by position is not followed.
 ``suppression-added: <file>``
     A source file has more ``# type: ignore``, ``# pyright: ignore``, ``# noqa`` or
     ``# pragma: no cover`` / ``no branch`` suppressions of any one kind and rule code (one removed
@@ -291,13 +292,16 @@ class _Function:
         #: Every call, in the same form, so a call that keeps its place but drops a tolerance is
         #: told apart from one that was removed.
         self.calls: Counter[str] = Counter()
-        #: Per tolerance keyword, the calls (in the same form) that do not pass it, so a call that
-        #: gains one is compared with the default it fell back to.
-        self.absent: dict[str, Counter[str]] = {}
-        #: That default, per ``(call, keyword)``: None where the function's default is not known.
+        #: Per tolerance keyword, the calls (in the same form) that do not name it, each with how it
+        #: is set instead: ``""`` when it is not (the function's default applies), else the
+        #: ``**mapping`` arguments that may pass it. A call that gains or changes one is compared
+        #: with that.
+        self.implicit: dict[str, Counter[tuple[str, str]]] = {}
+        #: The default, per ``(call, keyword)``: None where the function's default is not known.
         self.defaults: dict[tuple[str, str], float | None] = {}
-        #: Per tolerance keyword, the calls that do not name it but pass a ``**mapping``.
-        self.spread: dict[str, Counter[str]] = {}
+        #: Per call, what it may be paired with when edited: ``"tolerance"`` for a function with
+        #: known defaults (so a renamed or aliased one still pairs), else the function as written.
+        self.callees: dict[str, str] = {}
         #: ``"class"`` or ``"function"`` (the module itself counts as a function).
         self.kind = "function"
         #: Whether it is a pytest hook: named ``pytest_*`` or marked with ``hookimpl``.
@@ -752,17 +756,15 @@ class _TestScan(ast.NodeVisitor):
             if tolerances:
                 for keyword in tolerances:
                     function.tolerances.setdefault(str(keyword.arg), []).append((where, _number(keyword.value)))
-            # A call with ``**mapping`` may pass any tolerance it does not name, so it is not taken
-            # to lack one; one that replaces a call that did lack it is compared as passing it.
-            spread = any(k.arg is None for k in node.keywords)
-            # A known function is followed only for the tolerances it takes: passing another fails.
+            # A call with ``**mapping`` may pass any tolerance it does not name: its mappings, as
+            # written, stand for the value. A known function is followed only for the tolerances
+            # it takes, since passing another fails.
+            spread = ", ".join("**" + ast.unparse(k.value) for k in node.keywords if k.arg is None)
             defaults = _tolerance_defaults(self._judged(node.func, names))
+            function.callees[where] = "tolerance" if defaults else ast.unparse(node.func)
             for key in (defaults.keys() or _TOLERANCE_KEYWORDS) - {str(k.arg) for k in tolerances}:
-                if spread:
-                    function.spread.setdefault(key, Counter())[where] += 1
-                else:
-                    function.absent.setdefault(key, Counter())[where] += 1
-                    function.defaults[where, key] = defaults.get(key)
+                function.implicit.setdefault(key, Counter())[where, spread] += 1
+                function.defaults[where, key] = defaults.get(key)
         self.generic_visit(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
@@ -870,10 +872,6 @@ def _loosened(
     return len(paired_base) < len(unpaired_base) and not removed
 
 
-#: Stands for a call that still passes no tolerance of the name being compared.
-_NONE_PASSED = object()
-
-
 def _tolerance_defaults(names: list[list[str]]) -> dict[str, float]:
     """The defaults of the tolerances a call to one of *names* falls back to (the strictest, if several)."""
     found = [_TOLERANCE_DEFAULTS[tuple(name)] for name in names if tuple(name) in _TOLERANCE_DEFAULTS]
@@ -881,37 +879,38 @@ def _tolerance_defaults(names: list[list[str]]) -> dict[str, float]:
     return {key: min(table[key] for table in found) for key in keys}
 
 
-def _callee(where: str) -> str:
-    """The function a call (in the form ``where``) calls, as written."""
-    node = ast.parse(where, mode="eval").body
-    return ast.unparse(node.func) if isinstance(node, ast.Call) else where
+class _Implicit(str):
+    """A tolerance a call does not name: ``""`` for its default, else the ``**mapping`` arguments."""
 
 
 def _gained(before: _Function, after: _Function, key: str) -> bool:
-    """Whether a call that passed no tolerance *key* on the base side passes a looser one now.
+    """Whether a call that did not name the tolerance *key* now sets a looser one.
 
-    Such a call fell back to its function's default, so that is what a value it
-    gains is compared with; where the default is not known, any value counts as looser. The base
-    calls that lacked the tolerance and lack it fewer times now are paired with what replaced them,
-    most similar first, among calls to the same function: a value passed to a call that is new on
-    the head side (one :func:`_settle` leaves unpaired), a call that still passes none, or a call
-    that passes a ``**mapping`` (compared as an unknown value). A value paired with nothing belongs
-    to an added call.
+    Such a call either fell back to its function's default (from ``defaults``; where that is not
+    known, any value counts as looser) or passed ``**mapping`` arguments, which only the same
+    mappings match. The base calls set that way that are fewer now are paired with what replaced
+    them, most similar first, among calls to the same function (any function with known defaults
+    counts as one, so renaming or aliasing it still pairs): a value passed to a call that is new on
+    the head side (one :func:`_settle` leaves unpaired), or a call that still does not name it.
+    Paired with a call that now relies on its default, a call that passed mappings has lost them,
+    which counts as looser where the function's default is known. A value paired with nothing
+    belongs to an added call.
     """
-    base, head = before.tolerances.get(key, []), after.tolerances.get(key, [])
-    base_absent, head_absent = before.absent.get(key, Counter()), after.absent.get(key, Counter())
-    base_spread, head_spread = before.spread.get(key, Counter()), after.spread.get(key, Counter())
-    lacking = [where for where, count in (base_absent - head_absent).items() for _ in range(count)]
+    base_implicit, head_implicit = before.implicit.get(key, Counter()), after.implicit.get(key, Counter())
+    lacking = [entry for entry, count in (base_implicit - head_implicit).items() for _ in range(count)]
     replacing: list[tuple[str, object]] = [
-        *((where, _NONE_PASSED) for where, count in (head_absent - base_absent).items() for _ in range(count)),
-        *((where, "**") for where, count in (head_spread - base_spread).items() for _ in range(count)),
+        (where, _Implicit(spread))
+        for (where, spread), count in (head_implicit - base_implicit).items()
+        for _ in range(count)
     ]
+    head = after.tolerances.get(key, [])
     for call in dict.fromkeys(where for where, _ in head):
-        _, _, left = _settle([v for w, v in base if w == call], [v for w, v in head if w == call])
+        base = [v for w, v in before.tolerances.get(key, []) if w == call]
+        _, _, left = _settle(base, [v for w, v in head if w == call])
         replacing += [(call, value) for value in left]
-    callees = [_callee(where) for where in lacking], [_callee(where) for where, _ in replacing]
+    callees = [before.callees.get(w, w) for w, _ in lacking], [after.callees.get(w, w) for w, _ in replacing]
     pairs = sorted(
-        (-difflib.SequenceMatcher(None, b, h[0]).ratio(), i, j)
+        (-difflib.SequenceMatcher(None, b[0], h[0]).ratio(), i, j)
         for i, b in enumerate(lacking)
         for j, h in enumerate(replacing)
         if callees[0][i] == callees[1][j]
@@ -923,9 +922,16 @@ def _gained(before: _Function, after: _Function, key: str) -> bool:
             continue
         paired_base.add(i)
         paired_head.add(j)
-        value = replacing[j][1]
-        default = before.defaults.get((lacking[i], key))
-        if value is not _NONE_PASSED and (default is None or not _not_looser(default, value)):
+        (where, spread), value = lacking[i], replacing[j][1]
+        default = before.defaults.get((where, key))
+        if spread:
+            # Mappings are matched only by the same mappings; dropping them falls back to a known
+            # default, which may be looser than what they passed.
+            if value != spread and not (value == "" and default is None):
+                return True
+        elif isinstance(value, _Implicit) and not value:
+            continue
+        elif default is None or not _not_looser(default, value):
             return True
     return False
 
@@ -1009,7 +1015,7 @@ def _compare_function(where: str, before: _Function, after: _Function | None) ->
         items.add(f"cases-removed: {where}")
     if after.skips > before.skips:
         items.add(f"skip-added: {where}")
-    for key in sorted(before.tolerances.keys() | after.tolerances.keys() | after.spread.keys()):
+    for key in sorted(before.tolerances.keys() | after.tolerances.keys() | after.implicit.keys()):
         values = before.tolerances.get(key, [])
         # A tolerance that went with a removed assertion is part of that item; the ones that
         # remain must still not be looser.

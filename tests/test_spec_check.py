@@ -516,7 +516,8 @@ def _added_keyword(trees: tuple[Path, Path], base: str, head: str) -> list[str]:
         _write(
             root,
             "tests/test_two.py",
-            "import numpy as np\nimport pytest\n\n\ndef test_two(x, y, opts, close, TOL):\n" + body,
+            "import numpy as np\nimport pytest\nfrom numpy import allclose as ac\n\n\n"
+            "def test_two(x, y, opts, more, close, make, TOL):\n" + body,
         )
     return _items(trees)
 
@@ -531,8 +532,28 @@ def _added_keyword(trees: tuple[Path, Path], base: str, head: str) -> list[str]:
         ("close(x, y)", "close(x, y, atol=1e-9)", ["atol"]),
         ("np.allclose(x, y)", "np.allclose(x, y + 0, rtol=1e-3)", ["rtol"]),
         ("np.allclose(x, y)", "np.allclose(x, y, **opts)", ["atol", "rtol"]),
+        ("np.allclose(x, y, atol=0.0, **{})", 'np.allclose(x, y, atol=0.0, **{}, **{"rtol": 1e-3})', ["rtol"]),
+        ("np.allclose(x, y, **opts)", "np.allclose(x, y, rtol=1e-3, **opts)", ["rtol"]),
+        ("np.allclose(x, y, **opts)", "np.allclose(x, y, **more)", ["atol", "rtol"]),
+        ("np.allclose(x, y, **opts)", "np.allclose(x, y)", ["atol", "rtol"]),
+        ("np.allclose(x, y)", "ac(x, y, rtol=1e-3)", ["rtol"]),
+        ("np.allclose(x, y)", "np.isclose(x, y, rtol=1e-3).all()", ["rtol"]),
     ],
-    ids=["beside-another", "assert-allclose", "approx-abs", "not-a-number", "unknown-function", "edited", "mapping"],
+    ids=[
+        "beside-another",
+        "assert-allclose",
+        "approx-abs",
+        "not-a-number",
+        "unknown-function",
+        "edited",
+        "mapping",
+        "second-mapping",
+        "beside-a-mapping",
+        "other-mapping",
+        "mapping-dropped",
+        "aliased",
+        "renamed",
+    ],
 )
 def test_a_tolerance_added_to_a_kept_call_is_compared_with_the_default(
     trees: tuple[Path, Path], base: str, head: str, keys: list[str]
@@ -558,13 +579,29 @@ def test_a_tolerance_added_to_one_of_two_identical_calls_is_an_item(trees: tuple
         ("x == pytest.approx(y)", "x == pytest.approx(y, rel=1e-9)"),
         ("np.allclose(x, y)", "np.allclose(x, y + 0)"),
         ("np.allclose(x, y, **opts)", "np.allclose(x, y, **opts)"),
+        ("np.allclose(x, y, **opts)", "np.allclose(x + 0, y, **opts)"),
+        ("make(x, **opts)", "make(x)"),
+        ("np.allclose(x, y)", "ac(x, y, rtol=1e-5)"),
     ],
-    ids=["stricter", "the-default", "assert-allclose-zero", "approx-rel", "edited-without", "mapping-kept"],
+    ids=[
+        "stricter",
+        "the-default",
+        "assert-allclose-zero",
+        "approx-rel",
+        "edited-without",
+        "mapping-kept",
+        "mapping-kept-on-edit",
+        "mapping-dropped-unknown-function",
+        "aliased-default",
+    ],
 )
 def test_a_tolerance_added_no_looser_than_the_default_is_not_an_item(
     trees: tuple[Path, Path], base: str, head: str
 ) -> None:
-    """A tolerance a call gains that is no looser than the default it replaces is not an item."""
+    """A tolerance a call gains no looser than its default, or mappings it keeps, is not an item.
+
+    Dropping a mapping from a function whose defaults are not known is not followed either.
+    """
     assert _added_keyword(trees, f"    assert {base}\n", f"    assert {head}\n") == []
 
 
