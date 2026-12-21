@@ -1450,6 +1450,20 @@ def test_blank_lines_do_not_make_unrelated_files_a_rename(tmp_path: Path) -> Non
     assert spec_check._renames(base, head, ["src/old.py"], ["src/new.py"]) == []
 
 
+def test_shared_boilerplate_does_not_make_unrelated_files_a_rename(tmp_path: Path) -> None:
+    """A line repeated through both files counts once, so twenty ``pass`` lines cannot pair them."""
+    base, head = tmp_path / "base", tmp_path / "head"
+    _write(base, "src/old.py", "".join(f"def f{i}():\n    pass\n" for i in range(20)))
+    _write(head, "src/new.py", "".join(f"def g{i}():\n    pass\n" for i in range(20)))
+    assert spec_check._renames(base, head, ["src/old.py"], ["src/new.py"]) == []
+
+
+def test_a_baseline_name_that_cannot_be_a_path_is_skipped(tmp_path: Path) -> None:
+    """A name with a NUL character is not a file, and reading it does not crash the check."""
+    _write(tmp_path, "src/new.py", MODULE)
+    assert spec_check._renames(tmp_path, tmp_path, ["src/a\x00b.py"], ["src/new.py"]) == []
+
+
 @pytest.mark.parametrize("name", ["../outside.py", "OUTSIDE"], ids=["relative", "absolute"])
 def test_a_baseline_name_outside_the_checkout_is_not_read(trees: tuple[Path, Path], name: str) -> None:
     """A name in the pull request's baseline cannot make the check read a file outside the checkout."""

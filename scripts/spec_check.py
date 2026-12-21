@@ -100,10 +100,11 @@ Items, by kind:
     A source file was renamed or moved, and the new file's baseline entry is lower than the old
     file's. The ratchet holds a file the base branch's baseline does not have only to the floor, so
     a rename would otherwise lower it unnoticed. A removed file and an added one count as a rename
-    when at least half the non-blank lines of the longer of the two appear in the other, in any
-    order (git's rename threshold), each paired at most once, most similar first. A file split into
-    several, none of them half the old one, or merged into one more than twice its size, is not
-    followed. Only files inside the checkouts are read.
+    when at least half the distinct non-blank lines of the one with more of them appear in the
+    other, in any order (git's rename threshold), each paired at most once, most similar first. A
+    line repeated in both, such as ``pass``, counts once. A file split into several, none of them
+    half the old one, or merged into one more than twice its size, is not followed. Only files
+    inside the checkouts are read.
 ``checker-changed: <file>``
     A check script named by ``checkers`` (this script, the coverage ratchet, ...), or a module
     beside it that it imports (followed in turn, with the packages it is in; a package shadows a
@@ -1443,32 +1444,33 @@ def _coverage_items(base: Path, head: Path, baseline: str | None) -> set[str]:
                 removed.append(name)
         elif any(_lowered(value, now.get(kind)) for kind, value in entry.items()):
             items.add(f"coverage-lowered: {name}")
-    added = [name for name in after if name not in before and (head / name).is_file()]
+    added = [name for name in after if name not in before and _inside(head, name) is not None]
     for old, new in _renames(base, head, removed, added):
         if any(_lowered(value, after[new].get(kind)) for kind, value in before[old].items()):
             items.add(f"coverage-lowered: {old} -> {new}")
     return items
 
 
-#: The share of lines a removed file and an added one must have in common to count as a rename.
+#: The share of distinct lines a removed file and an added one must have in common to count as a rename.
 _RENAME_SIMILARITY = 0.5
 
 
 def _renames(base: Path, head: Path, removed: list[str], added: list[str]) -> list[tuple[str, str]]:
     """The removed files of *base* paired with the added files of *head* they were renamed to.
 
-    A pair counts when at least half the non-blank lines of the longer file appear in the other, in
-    any order; each file is paired at most once, the most similar pairs first (a tie goes to the
-    names that sort first). Only files inside their checkout are read: a name in a baseline may not
-    lead out of it.
+    A pair counts when at least half the distinct non-blank lines of the file with more of them
+    appear in the other, in any order. A line repeated through both files, such as ``pass``, counts
+    once, so shared boilerplate cannot pair two files that share little else. Each file is paired at
+    most once, the most similar pairs first (a tie goes to the names that sort first). Only files
+    inside their checkout are read: a name in a baseline may not lead out of it.
     """
     old = {name: lines for name in removed if (lines := _lines(base, name)) is not None}
     new = {name: lines for name in added if (lines := _lines(head, name)) is not None}
     scored = []
     for before, a in old.items():
         for after, b in new.items():
-            longer = max(a.total(), b.total())
-            similarity = (a & b).total() / longer if longer else 1.0
+            larger = max(len(a), len(b))
+            similarity = len(a & b) / larger if larger else 1.0
             if similarity >= _RENAME_SIMILARITY:
                 scored.append((-similarity, before, after))
     pairs, used = [], set()
@@ -1479,18 +1481,22 @@ def _renames(base: Path, head: Path, removed: list[str], added: list[str]) -> li
     return pairs
 
 
-def _lines(root: Path, name: str) -> Counter[str] | None:
-    """The non-blank lines of the file *name* in *root*, counted; None if it is not a file inside *root*."""
+def _inside(root: Path, name: str) -> Path | None:
+    """The file *name* in *root*, or None if it is not a file inside *root* (or cannot be a path)."""
     path = root / name
     try:
-        inside = path.resolve().is_relative_to(root.resolve()) and path.is_file()
-    except OSError:
+        return path if path.resolve().is_relative_to(root.resolve()) and path.is_file() else None
+    except (OSError, ValueError):
         return None
-    if not inside:
+
+
+def _lines(root: Path, name: str) -> frozenset[str] | None:
+    """The distinct non-blank lines of the file *name* in *root*, stripped; None if it is not a file inside *root*."""
+    path = _inside(root, name)
+    if path is None:
         return None
-    return Counter(
-        line.strip() for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()
-    )
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return frozenset(line.strip() for line in text.splitlines() if line.strip())
 
 
 def _lowered(before: object, after: object) -> bool:
