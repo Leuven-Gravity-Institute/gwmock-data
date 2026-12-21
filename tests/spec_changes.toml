@@ -25,3 +25,11 @@ reason = "The check now reports skips in added helpers, helper modules, nested f
 [[change]]
 item = "checker-changed: scripts/spec_check.py"
 reason = "A tolerance keyword added to a call that passed none is now compared with the function's default (numpy allclose, isclose, testing.assert_allclose; pytest.approx), and reported for any other function; added or changed **mapping arguments, dropped ones for those functions, and tolerance keys added to, raised in or dropped from mappings that reach a call as **mapping, are reported too. It reports more, never less."
+
+[[change]]
+item = "checker-changed: scripts/coverage_ratchet.py"
+reason = "The ratchet now fails a run in which pytest exits with a non-zero status, and update refuses to write a baseline from one; it accepts less, never more."
+
+[[change]]
+item = "checker-changed: scripts/spec_check.py"
+reason = "A source file renamed or moved, whose baseline entry is lower than that of the file it replaced, is now reported as coverage-lowered: <old> -> <new>. It reports more, never less."

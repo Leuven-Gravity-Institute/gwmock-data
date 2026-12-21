@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import shutil
 import symtable
 import tomllib
@@ -1326,9 +1327,20 @@ def _ratchet_items(trees: tuple[Path, Path], head_baseline: str) -> list[str]:
         '{"src/pkg/__init__.py": {"branches": 100.0, "lines": "97.5"}}',
         '{"src/pkg/__init__.py": {"branches": 100.0}}',
         '{"src/pkg/__init__.py": {"branches": 100.0, "lines": NaN}}',
+        '{"src/pkg/__init__.py": {"branches": 100.0, "lines": Infinity}}',
+        '{"src/pkg/__init__.py": {"branches": 100.0, "lines": -Infinity}}',
         "{}",
     ],
-    ids=["lines-lowered", "branches-lowered", "not-a-number", "kind-removed", "not-finite", "entry-removed"],
+    ids=[
+        "lines-lowered",
+        "branches-lowered",
+        "not-a-number",
+        "kind-removed",
+        "not-finite",
+        "infinite",
+        "minus-infinite",
+        "entry-removed",
+    ],
 )
 def test_a_lowered_coverage_baseline_entry_is_an_item(trees: tuple[Path, Path], head_baseline: str) -> None:
     """Lowering or dropping an entry of the coverage baseline, for a file that remains, is an item."""
@@ -1354,6 +1366,61 @@ def test_an_entry_removed_with_its_source_file_is_not_an_item(trees: tuple[Path,
     """A baseline entry goes with the source file it measured."""
     (trees[1] / "src/pkg/__init__.py").unlink()
     assert _ratchet_items(trees, "{}") == []
+
+
+#: A source file long enough that a small edit keeps most of its lines.
+MODULE = "".join(f"VALUE_{i} = {i}\n" for i in range(20))
+
+
+def _renamed(trees: tuple[Path, Path], new_text: str, lines: float, copied: float | None = None) -> list[str]:
+    """Items when src/pkg/old.py (lines 97.5%) becomes src/pkg/new.py with *new_text*, recorded at *lines*.
+
+    With *copied*, the head also adds src/pkg/copy.py, an exact copy of the old file, recorded at *copied*.
+    """
+    base, head = trees
+    for root in trees:
+        _write(root, "pyproject.toml", PYPROJECT + RATCHET)
+    _write(base, "src/pkg/old.py", MODULE)
+    _write(head, "src/pkg/new.py", new_text)
+    after = {"src/pkg/new.py": {"branches": 100.0, "lines": lines}}
+    if copied is not None:
+        _write(head, "src/pkg/copy.py", MODULE)
+        after["src/pkg/copy.py"] = {"branches": 100.0, "lines": copied}
+    _write(base, "tests/coverage_baseline.json", json.dumps({"src/pkg/old.py": {"branches": 100.0, "lines": 97.5}}))
+    _write(head, "tests/coverage_baseline.json", json.dumps(after))
+    return spec_check.find_items(base, head, spec_check.load_config(tomllib.loads(PYPROJECT + RATCHET)))
+
+
+@pytest.mark.parametrize(
+    "new_text",
+    [MODULE, MODULE.replace("VALUE_3 = 3", "VALUE_3 = 33") + "EXTRA = 1\n"],
+    ids=["moved", "moved-and-edited"],
+)
+def test_a_renamed_file_with_a_lower_baseline_is_an_item(trees: tuple[Path, Path], new_text: str) -> None:
+    """A rename does not reset a file's coverage to the floor the ratchet holds new files to."""
+    assert _renamed(trees, new_text, 95.0) == ["coverage-lowered: src/pkg/old.py -> src/pkg/new.py"]
+
+
+@pytest.mark.parametrize(
+    ("new_text", "lines"),
+    [(MODULE, 97.5), (MODULE, 100.0), ("".join(f"OTHER_{i} = {i}\n" for i in range(20)), 95.0)],
+    ids=["kept", "raised", "unrelated-file"],
+)
+def test_a_renamed_file_kept_or_raised_or_a_new_unrelated_file_is_not_an_item(
+    trees: tuple[Path, Path], new_text: str, lines: float
+) -> None:
+    """Keeping or raising a renamed file's entry is no item, and neither is a new file unlike the removed one."""
+    assert _renamed(trees, new_text, lines) == []
+
+
+@pytest.mark.parametrize(
+    ("copied", "items"), [(95.0, ["coverage-lowered: src/pkg/old.py -> src/pkg/copy.py"]), (97.5, [])]
+)
+def test_a_rename_is_paired_with_the_most_similar_new_file(
+    trees: tuple[Path, Path], copied: float, items: list[str]
+) -> None:
+    """Of two new files like the removed one, the exact copy takes its baseline, not the edited one."""
+    assert _renamed(trees, MODULE.replace("VALUE_3 = 3", "VALUE_3 = 33"), 95.0, copied) == items
 
 
 def test_a_changed_ratchet_setting_is_an_item(trees: tuple[Path, Path]) -> None:

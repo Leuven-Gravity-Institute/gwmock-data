@@ -94,7 +94,15 @@ Items, by kind:
     every rule; narrowing such a comment to named codes is therefore reported too.
 ``coverage-lowered: <file>``
     An entry of the coverage baseline named by ``[tool.coverage-ratchet]`` (see
-    ``scripts/coverage_ratchet.py``) was lowered, or removed while its source file remains.
+    ``scripts/coverage_ratchet.py``) was lowered, or removed while its source file remains. A value
+    that is not a finite number counts as lowered unless it is unchanged.
+``coverage-lowered: <old file> -> <new file>``
+    A source file was renamed or moved, and the new file's baseline entry is lower than the old
+    file's. The ratchet holds a file the base branch's baseline does not have only to the floor, so
+    a rename would otherwise lower it unnoticed. A removed file and an added one count as a rename
+    when at least half their lines match (as for git's rename detection), each paired at most once,
+    most similar first. A file split into several, none of them half like the old one, is not
+    followed.
 ``checker-changed: <file>``
     A check script named by ``checkers`` (this script, the coverage ratchet, ...), or a module
     beside it that it imports (followed in turn, with the packages it is in; a package shadows a
@@ -1424,14 +1432,53 @@ def _coverage_items(base: Path, head: Path, baseline: str | None) -> set[str]:
         return set()
     before, after = _read_baseline(base / baseline), _read_baseline(head / baseline)
     items = set()
+    removed = []
     for name, entry in before.items():
         now = after.get(name)
         if now is None:
             if (head / name).exists():
                 items.add(f"coverage-lowered: {name}")
+            else:
+                removed.append(name)
         elif any(_lowered(value, now.get(kind)) for kind, value in entry.items()):
             items.add(f"coverage-lowered: {name}")
+    added = [name for name in after if name not in before and (head / name).is_file()]
+    for old, new in _renames(base, head, removed, added):
+        if any(_lowered(value, after[new].get(kind)) for kind, value in before[old].items()):
+            items.add(f"coverage-lowered: {old} -> {new}")
     return items
+
+
+#: The share of lines a removed file and an added one must have in common to count as a rename.
+_RENAME_SIMILARITY = 0.5
+
+
+def _renames(base: Path, head: Path, removed: list[str], added: list[str]) -> list[tuple[str, str]]:
+    """The removed files of *base* paired with the added files of *head* they were renamed to.
+
+    A pair counts when at least half their lines match; each file is paired at most once, the most
+    similar pairs first (a tie goes to the names that sort first).
+    """
+    old = {name: _lines(base / name) for name in removed if (base / name).is_file()}
+    new = {name: _lines(head / name) for name in added}
+    scored = []
+    for before, a in old.items():
+        for after, b in new.items():
+            matcher = difflib.SequenceMatcher(None, a, b, autojunk=False)
+            if matcher.real_quick_ratio() >= _RENAME_SIMILARITY and matcher.quick_ratio() >= _RENAME_SIMILARITY:
+                ratio = matcher.ratio()
+                if ratio >= _RENAME_SIMILARITY:
+                    scored.append((-ratio, before, after))
+    pairs, used = [], set()
+    for _, before, after in sorted(scored):
+        if before not in used and after not in used:
+            used |= {before, after}
+            pairs.append((before, after))
+    return pairs
+
+
+def _lines(path: Path) -> list[str]:
+    return path.read_text(encoding="utf-8", errors="replace").splitlines()
 
 
 def _lowered(before: object, after: object) -> bool:
