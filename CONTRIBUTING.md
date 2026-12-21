@@ -184,6 +184,28 @@ submitting a pull request—this guide will help you get started.
     tolerance change as well as the removal (here: "spin is now compared at rtol=1e-2 instead of
     1e-8, because ...").
 
+    A call that passes no tolerance falls back to its function's default, so one that gains a
+    tolerance (`np.allclose(x, y)` becoming `np.allclose(x, y, rtol=1e-3)`) is compared with that
+    default: `rtol=1e-5` and `atol=1e-8` for numpy's `allclose` and `isclose`, `rtol=1e-7` and
+    `atol=0` for `numpy.testing.assert_allclose`, and `rel=1e-6` and `abs=1e-12` for
+    `pytest.approx`. Renaming the call among these (`np.allclose(x, y)` becoming
+    `np.isclose(x, y, rtol=1e-3).all()`) does not change that. For any other function the check
+    does not know the default, so every tolerance it gains is reported. A `**mapping` argument may
+    pass any tolerance, so adding, changing or replacing one is reported, and so is dropping one
+    from the functions above. A tolerance key added to, raised in or dropped from a mapping that
+    reaches a call as `**opts` (bound to a name the same function passes that way, a module-level
+    name imported from that module, by name or `*`, and passed that way, or returned by a fixture
+    or helper a test passes as `**name` or `**name()`, under its own name or an imported alias) is
+    reported too, and so is a computed key. The keys of a mapping that is only data are not
+    followed, though a tolerance keyword passed to `dict(...)` is compared like any call's. Declare
+    such an item, giving the value it replaces, when it is no looser.
+
+    The check cannot see every route a tolerance takes, so do not rely on it to report these: a
+    tolerance passed by position; a mapping bound to an attribute (`self.opts`, `helpers.OPTS`) or
+    by unpacking (`opts, other = ...`); a mapping changed in place (`opts["rtol"] = 1e-3`,
+    `opts.update(...)`). Two test modules with the same file name in different directories are
+    not told apart, which can only report a mapping that is not passed.
+
     To see the items of your branch before you push, with `main` merged into it:
 
     ```shell

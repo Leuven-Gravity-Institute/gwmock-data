@@ -66,7 +66,26 @@ Items, by kind:
     not an item, and one that disappears with a removed assertion is part of that
     ``assert-removed`` item. An edited call paired with a removed one is compared with the removed
     call's tolerance, so raising its own up to that value is covered by the ``assert-removed``
-    item rather than reported separately (CONTRIBUTING.md has an example).
+    item rather than reported separately (CONTRIBUTING.md has an example). A call that passed no
+    such argument and gains one (kept, or edited and paired the same way with calls to the same
+    function first, then with calls to any of the functions below) is compared with the default it
+    fell back to: ``rtol`` and ``atol`` of numpy's ``allclose``, ``isclose`` and
+    ``testing.assert_allclose``, ``rel`` and ``abs`` of ``pytest.approx``. For any other function
+    the default is not known, so any value it gains is an item. ``**mapping`` arguments may pass
+    any tolerance: adding, changing or replacing them is an item, and so is dropping them from one
+    of the functions above. A mapping (``{...}``, a dict comprehension or ``dict(...)``) that may
+    reach a call as ``**mapping`` is followed like a call to a function whose default is not known:
+    a tolerance key it gains, raises or drops is an item, and so is a key it computes. It may reach
+    one when written there, bound to a name the same function passes as ``**name`` (at module
+    level, a name the module passes so, or a test file imports from it, by name or ``*``, and passes
+    so), or returned by a function, lambda or fixture any test file passes as ``**name`` or
+    ``**name()`` (or imports under another name and passes so). Mappings bound to different names
+    are compared separately. The keys of other mappings are data and are not followed, though a
+    tolerance keyword passed to ``dict(...)`` is compared like any call's. A tolerance passed by
+    position, a mapping bound to an attribute or by unpacking, or one changed in place
+    (``opts["rtol"] = ...``, ``opts.update(...)``), is not followed. An import is matched to a
+    module by its file name, so two modules of the same name in different directories are not told
+    apart: that can only report a mapping that is not passed, never hide one.
 ``suppression-added: <file>``
     A source file has more ``# type: ignore``, ``# pyright: ignore``, ``# noqa`` or
     ``# pragma: no cover`` / ``no branch`` suppressions of any one kind and rule code (one removed
@@ -178,6 +197,17 @@ _STAR_NAMES = _SKIPS | {"raises", "warns", "mark"}
 #: Keyword arguments that set a tolerance.
 _TOLERANCE_KEYWORDS = frozenset({"atol", "rtol", "abs", "rel"})
 
+#: The tolerance a call falls back to when it does not pass one, per function (as imported). A
+#: tolerance passed to any other function, or one these do not take, is compared with no default,
+#: so adding it counts as loosening.
+_TOLERANCE_DEFAULTS: dict[tuple[str, ...], dict[str, float]] = {
+    ("numpy", "allclose"): {"rtol": 1e-5, "atol": 1e-8},
+    ("numpy", "isclose"): {"rtol": 1e-5, "atol": 1e-8},
+    ("numpy", "testing", "assert_allclose"): {"rtol": 1e-7, "atol": 0.0},
+    # approx(x, abs=a) drops the relative tolerance, so abs is compared with its own default only.
+    ("pytest", "approx"): {"rel": 1e-6, "abs": 1e-12},
+}
+
 #: Assigned names that hold a tolerance.
 _TOLERANCE_NAME = re.compile(r"(?i)^(a|r)?tol(erance)?$|_(a|r)?tol(erance)?$")
 
@@ -274,12 +304,51 @@ class _Function:
         #: Every call, in the same form, so a call that keeps its place but drops a tolerance is
         #: told apart from one that was removed.
         self.calls: Counter[str] = Counter()
+        #: Per tolerance keyword, the calls (in the same form) that do not name it, each with how it
+        #: is set instead: ``""`` when it is not (the function's default applies), else the
+        #: ``**mapping`` arguments that may pass it. A call that gains or changes one is compared
+        #: with that.
+        self.implicit: dict[str, Counter[tuple[str, str]]] = {}
+        #: The default, per ``(call, keyword)``: None where the function's default is not known.
+        self.defaults: dict[tuple[str, str], float | None] = {}
+        #: Per call, what it may be paired with when edited: ``"tolerance"`` for a function with
+        #: known defaults (so a renamed or aliased one still pairs), else the function as written.
+        self.callees: dict[str, str] = {}
+        #: Per call, the function as written, so an edited call pairs with its own function first.
+        self.written: dict[str, str] = {}
         #: ``"class"`` or ``"function"`` (the module itself counts as a function).
         self.kind = "function"
         #: Whether it is a pytest hook: named ``pytest_*`` or marked with ``hookimpl``.
         self.hook = False
         #: Its syntax tree, without positions, so a changed hook is told from an unchanged one.
         self.tree = ""
+
+    def record(
+        self,
+        where: str,
+        written: str,
+        named: dict[str, ast.expr],
+        spread: list[ast.expr],
+        defaults: dict[str, float] | None,
+    ) -> None:
+        """Record the tolerances one call to *written*, in the form *where*, sets (or one mapping does).
+
+        *named* are the ones it names; any other it may set through *spread* (``**mapping``
+        arguments, which stand for the value as written) or leaves at the default. A known function
+        (with *defaults*) is followed only for the tolerances it takes, since passing another fails.
+        With *defaults* None (a ``dict(...)`` that never reaches a call), only what it names is.
+        """
+        self.calls[where] += 1
+        for key, value in named.items():
+            self.tolerances.setdefault(key, []).append((where, _number(value)))
+        if defaults is None:
+            return
+        mappings = ", ".join("**" + ast.unparse(value) for value in spread)
+        self.callees[where] = "tolerance" if defaults else written
+        self.written[where] = written
+        for key in (defaults.keys() or _TOLERANCE_KEYWORDS) - named.keys():
+            self.implicit.setdefault(key, Counter())[where, mappings] += 1
+            self.defaults[where, key] = defaults.get(key)
 
 
 #: Positional index of the argument values in ``pytest.mark.parametrize(names, values)``.
@@ -548,6 +617,86 @@ def _vacuous_call(name: list[str], node: ast.Call) -> bool:
     return equal or _same(first, second)
 
 
+def _builds_dict(node: ast.Call) -> bool:
+    return isinstance(node.func, ast.Name) and node.func.id == "dict"
+
+
+def spread_names(tree: ast.AST) -> set[str]:
+    """The names *tree* passes as ``**name`` or ``**name(...)``, to a call or into a mapping."""
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        values: list[ast.expr] = []
+        if isinstance(node, ast.Call):
+            values = [k.value for k in node.keywords if k.arg is None]
+        elif isinstance(node, ast.Dict):
+            values = [v for k, v in zip(node.keys, node.values, strict=True) if k is None]
+        for value in values:
+            target = value.func if isinstance(value, ast.Call) else value
+            if isinstance(target, ast.Name):
+                names.add(target.id)
+    return names
+
+
+def imported_spread_names(tree: ast.AST) -> set[tuple[str, str]]:
+    """What *tree* imports from another module and passes as ``**name``: (module, name as named there).
+
+    The module is the last part of its dotted name, as its file is named; a star import stands for
+    every name *tree* passes so.
+    """
+    spread = spread_names(tree)
+    found: set[tuple[str, str]] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            module = node.module.rpartition(".")[2]
+            for alias in node.names:
+                if alias.name == "*":
+                    found |= {(module, name) for name in spread}
+                elif (alias.asname or alias.name) in spread:
+                    found.add((module, alias.name))
+    return found
+
+
+def _passed_mappings(tree: ast.Module, called: set[str], imported: set[str]) -> dict[int, str]:
+    """The mappings in *tree* that may reach a call as ``**mapping``: their ids, each with its name.
+
+    A mapping is a ``{...}`` literal, a dict comprehension or a ``dict(...)`` call. It may reach a
+    call when it is written there as ``**mapping``; when a function binds it to a name that function
+    passes as ``**name``; when the module binds it to a name the module passes so, or that a test file
+    imports from this module (by name or ``*``) and passes so (*imported*); or when a function, or a lambda bound to a name, returns or
+    yields it whose name any test file passes as ``**name`` or ``**name()`` (*called*: a fixture is
+    passed by its name). A name bound in one function and passed in another is not followed.
+
+    The name is the one it is bound to or returned from (empty where it is written at the call), so
+    that two mappings bound to different names are never taken for each other.
+    """
+    found: list[tuple[str, ast.expr | None]] = []
+
+    def visit(node: ast.AST, passed: set[str]) -> None:
+        if isinstance(node, ast.Call):
+            found.extend(("", k.value) for k in node.keywords if k.arg is None)
+        elif isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names = {t.id for t in targets if isinstance(t, ast.Name)}
+            label = ", ".join(sorted(names))
+            if names & passed:
+                found.append((label, node.value))
+            if isinstance(node.value, ast.Lambda) and names & called:
+                found.append((label, node.value.body))
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+            if not isinstance(node, ast.Lambda) and node.name in called:
+                found.extend((node.name, n.value) for n in ast.walk(node) if isinstance(n, ast.Return | ast.Yield))
+            passed = spread_names(node)
+        for child in ast.iter_child_nodes(node):
+            visit(child, passed)
+
+    visit(tree, imported | spread_names(tree))
+    return {
+        id(value): label
+        for label, value in found
+        if isinstance(value, ast.Dict | ast.DictComp) or (isinstance(value, ast.Call) and _builds_dict(value))
+    }
+
+
 class _TestScan(ast.NodeVisitor):
     """Collect, per function, its assertions, parametrize cases, skips and tolerances."""
 
@@ -556,8 +705,12 @@ class _TestScan(ast.NodeVisitor):
         imported: dict[str, list[list[str]]] | None = None,
         bound: set[str] | None = None,
         table: symtable.SymbolTable | None = None,
+        mappings: dict[int, str] | None = None,
     ) -> None:
         self.functions: dict[str, _Function] = {"<module>": _Function()}
+        # The ids of the mappings (``{...}``, comprehensions, ``dict(...)``) that may reach a call
+        # as ``**mapping``, each with the name it is bound to: see _passed_mappings.
+        self._mappings = mappings or {}
         self._stack: list[str] = []
         self._imported = imported or {}
         # The names the module binds other than by import, and Python's own scopes from the module's
@@ -686,6 +839,8 @@ class _TestScan(ast.NodeVisitor):
         self._nested(node)
 
     def visit_DictComp(self, node: ast.DictComp) -> None:
+        if id(node) in self._mappings:
+            self._current().record(self._mapping(node, "{}"), "{}", {}, [node], {})
         self._nested(node)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -712,8 +867,14 @@ class _TestScan(ast.NodeVisitor):
         if any(name[-1] in _SKIPS and name[0] in _ROOTS for name in names):
             self._current().skips += 1
 
+    def _mapping(self, node: ast.expr, form: str) -> str:
+        """The form a followed mapping is recorded in: *form*, after the name it is bound to."""
+        label = self._mappings.get(id(node), "")
+        return f"{label} = {form}" if label else form
+
     def visit_Call(self, node: ast.Call) -> None:
-        if self._stack:
+        # A ``dict(...)`` that reaches a call is followed at module level too, like ``{...}``.
+        if self._stack or id(node) in self._mappings:
             function = self._current()
             names = self._resolve(node.func)
             if any(name[-2:] in (["pytest", "raises"], ["pytest", "warns"]) for name in names) or (
@@ -723,11 +884,34 @@ class _TestScan(ast.NodeVisitor):
                 function.asserts += 1
             tolerances = [k for k in node.keywords if k.arg in _TOLERANCE_KEYWORDS]
             bare = ast.Call(node.func, node.args, [k for k in node.keywords if k not in tolerances])
-            where = ast.unparse(bare)
-            function.calls[where] += 1
-            if tolerances:
-                for keyword in tolerances:
-                    function.tolerances.setdefault(str(keyword.arg), []).append((where, _number(keyword.value)))
+            function.record(
+                self._mapping(node, ast.unparse(bare)),
+                ast.unparse(node.func),
+                {str(k.arg): k.value for k in tolerances},
+                [k.value for k in node.keywords if k.arg is None],
+                _tolerance_defaults(self._judged(node.func, names))
+                if id(node) in self._mappings or not _builds_dict(node)
+                else None,
+            )
+        self.generic_visit(node)
+
+    def visit_Dict(self, node: ast.Dict) -> None:
+        # A mapping that reaches a call as ``**mapping`` is followed like a call to a function whose
+        # defaults are not known: a tolerance it gains by key is an item. A key it computes may be
+        # any tolerance, so it stands for the value as written, like a ``**`` entry.
+        if id(node) in self._mappings:
+            named: dict[str, ast.expr] = {}
+            rest: list[tuple[ast.expr | None, ast.expr]] = []
+            spread: list[ast.expr] = []
+            for key, value in zip(node.keys, node.values, strict=True):
+                if isinstance(key, ast.Constant) and key.value in _TOLERANCE_KEYWORDS:
+                    named[key.value] = value
+                elif key is None or not isinstance(key, ast.Constant):
+                    spread.append(value if key is None else ast.Dict([key], [value]))
+                else:
+                    rest.append((key, value))
+            bare = ast.Dict([k for k, _ in rest], [v for _, v in rest])
+            self._current().record(self._mapping(node, ast.unparse(bare)), "{}", named, spread, {})
         self.generic_visit(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
@@ -745,10 +929,18 @@ class _TestScan(ast.NodeVisitor):
                 self._current().tolerances.setdefault(target.id, []).append(("", _number(value)))
 
 
-def scan_tests(path: Path, label: str) -> _TestScan:
-    """Scan one Python file under the test directories."""
+def scan_tests(path: Path, label: str, spread: tuple[set[str], set[tuple[str, str]]] | None = None) -> _TestScan:
+    """Scan one Python file under the test directories.
+
+    *spread*: the names any of them passes as ``**name`` or ``**name()``, and those of them it
+    imported, with the module it imported each from (see _passed_mappings).
+    """
     tree = _parse(path, label)
-    scan = _TestScan(_imported_names(tree), _module_bindings(tree), _symbol_table(path.read_bytes(), label))
+    called, imported = spread or (set(), set())
+    # A helper imported under another name is returned from under the name it is defined with.
+    mine = {name for module, name in imported if module == path.stem}
+    mappings = _passed_mappings(tree, called | mine, mine)
+    scan = _TestScan(_imported_names(tree), _module_bindings(tree), _symbol_table(path.read_bytes(), label), mappings)
     scan.visit(tree)
     return scan
 
@@ -835,6 +1027,74 @@ def _loosened(
     return len(paired_base) < len(unpaired_base) and not removed
 
 
+def _tolerance_defaults(names: list[list[str]]) -> dict[str, float]:
+    """The defaults of the tolerances a call to one of *names* falls back to (the strictest, if several)."""
+    found = [_TOLERANCE_DEFAULTS[tuple(name)] for name in names if tuple(name) in _TOLERANCE_DEFAULTS]
+    keys = set.intersection(*(set(table) for table in found)) if found else set()
+    return {key: min(table[key] for table in found) for key in keys}
+
+
+class _Implicit(str):
+    """A tolerance a call does not name: ``""`` for its default, else the ``**mapping`` arguments."""
+
+
+def _gained(before: _Function, after: _Function, key: str) -> bool:
+    """Whether a call that did not name the tolerance *key* now sets a looser one.
+
+    Such a call either fell back to its function's default (from ``defaults``; where that is not
+    known, any value counts as looser) or passed ``**mapping`` arguments, which only the same
+    mappings match. The base calls set that way that are fewer now are paired with what replaced
+    them, most similar first, among calls to the same function (any function with known defaults
+    counts as one, so renaming or aliasing it still pairs): a value passed to a call that is new on
+    the head side (one :func:`_settle` leaves unpaired), or a call that still does not name it.
+    Paired with a call that now relies on its default, a call that passed mappings has lost them,
+    which counts as looser where the function's default is known. A value paired with nothing
+    belongs to an added call.
+    """
+    base_implicit, head_implicit = before.implicit.get(key, Counter()), after.implicit.get(key, Counter())
+    lacking = [entry for entry, count in (base_implicit - head_implicit).items() for _ in range(count)]
+    replacing: list[tuple[str, object]] = [
+        (where, _Implicit(spread))
+        for (where, spread), count in (head_implicit - base_implicit).items()
+        for _ in range(count)
+    ]
+    head = after.tolerances.get(key, [])
+    for call in dict.fromkeys(where for where, _ in head):
+        base = [v for w, v in before.tolerances.get(key, []) if w == call]
+        _, _, left = _settle(base, [v for w, v in head if w == call])
+        replacing += [(call, value) for value in left]
+    callees = [before.callees.get(w, w) for w, _ in lacking], [after.callees.get(w, w) for w, _ in replacing]
+    written = [before.written.get(w, w) for w, _ in lacking], [after.written.get(w, w) for w, _ in replacing]
+    # A call to the same function as written is paired first; another known tolerance function
+    # only with what is left, so a renamed call still pairs but a new call to another one does not
+    # take the place of an edited call's own new form.
+    pairs = sorted(
+        (written[0][i] != written[1][j], -difflib.SequenceMatcher(None, b[0], h[0]).ratio(), i, j)
+        for i, b in enumerate(lacking)
+        for j, h in enumerate(replacing)
+        if callees[0][i] == callees[1][j]
+    )
+    paired_base: set[int] = set()
+    paired_head: set[int] = set()
+    for _, _, i, j in pairs:
+        if i in paired_base or j in paired_head:
+            continue
+        paired_base.add(i)
+        paired_head.add(j)
+        (where, spread), value = lacking[i], replacing[j][1]
+        default = before.defaults.get((where, key))
+        if spread:
+            # Mappings are matched only by the same mappings; dropping them falls back to a known
+            # default, which may be looser than what they passed.
+            if value != spread and not (value == "" and default is None):
+                return True
+        elif isinstance(value, _Implicit) and not value:
+            continue
+        elif default is None or not _not_looser(default, value):
+            return True
+    return False
+
+
 def _suppressions(comment: str) -> list[str]:
     """The suppressions a comment holds.
 
@@ -914,7 +1174,8 @@ def _compare_function(where: str, before: _Function, after: _Function | None) ->
         items.add(f"cases-removed: {where}")
     if after.skips > before.skips:
         items.add(f"skip-added: {where}")
-    for key, values in before.tolerances.items():
+    for key in sorted(before.tolerances.keys() | after.tolerances.keys() | after.implicit.keys()):
+        values = before.tolerances.get(key, [])
         # A tolerance that went with a removed assertion is part of that item; the ones that
         # remain must still not be looser.
         if _loosened(
@@ -923,7 +1184,7 @@ def _compare_function(where: str, before: _Function, after: _Function | None) ->
             removed=after.asserts < before.asserts,
             base_calls=before.calls,
             head_calls=after.calls,
-        ):
+        ) or _gained(before, after, key):
             items.add(f"tolerance-loosened: {where} {key}")
     return items
 
@@ -1000,22 +1261,29 @@ def _test_items(base: Path, head: Path, directories: list[str]) -> set[str]:
     items: set[str] = set()
     head_tests = _python_files(head, directories)
     base_tests = _python_files(base, directories)
+    # The names any test file passes as ``**name``, on either side, and those it imported: a fixture or
+    # helper defined in one file may be passed in another.
+    trees = [_parse(path, label) for label, path in [*head_tests.items(), *base_tests.items()]]
+    spread = (
+        {name for tree in trees for name in spread_names(tree)},
+        {name for tree in trees for name in imported_spread_names(tree)},
+    )
     for label, base_path in base_tests.items():
-        base_scan = scan_tests(base_path, label)
+        base_scan = scan_tests(base_path, label, spread)
         if label not in head_tests:  # the whole file is gone: name what it held
             for name, before in base_scan.functions.items():
                 if name != "<module>":
                     items |= _compare_function(f"{label}::{name}", before, None)
             items |= _changed_hooks(label, base_scan.functions, {})
             continue
-        head_scan = scan_tests(head_tests[label], label)
+        head_scan = scan_tests(head_tests[label], label, spread)
         for name, before in base_scan.functions.items():
             items |= _compare_function(f"{label}::{name}", before, head_scan.functions.get(name))
         items |= _added_skips(label, head_scan, base_scan.functions)
         items |= _changed_hooks(label, base_scan.functions, head_scan.functions)
     for label, head_path in head_tests.items():
         if label not in base_tests:
-            head_scan = scan_tests(head_path, label)
+            head_scan = scan_tests(head_path, label, spread)
             items |= _added_skips(label, head_scan, {})
             items |= _changed_hooks(label, {}, head_scan.functions)
     skipped = {item.removeprefix("skip-added: ") for item in items if item.startswith("skip-added: ")}

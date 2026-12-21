@@ -510,6 +510,303 @@ def test_a_tolerance_dropped_from_a_kept_call_beside_an_added_one_is_an_item(tre
     assert _two_calls(trees, base, head) == ["tolerance-loosened: tests/test_two.py::test_two atol"]
 
 
+def _added_keyword(trees: tuple[Path, Path], base: str, head: str) -> list[str]:
+    """The items of a test whose body *base* becomes *head*, with numpy and pytest imported."""
+    for root, body in zip(trees, (base, head), strict=True):
+        _write(
+            root,
+            "tests/test_two.py",
+            "import numpy as np\nimport pytest\nfrom numpy import allclose as ac\n\n\n"
+            "def test_two(x, y, opts, more, close, make, TOL):\n" + body,
+        )
+    return _items(trees)
+
+
+@pytest.mark.parametrize(
+    ("base", "head", "keys"),
+    [
+        ("np.allclose(x, y, atol=0.0)", "np.allclose(x, y, atol=0.0, rtol=1e-3)", ["rtol"]),
+        ("np.testing.assert_allclose(x, y)", "np.testing.assert_allclose(x, y, atol=1e-12)", ["atol"]),
+        ("x == pytest.approx(y)", "x == pytest.approx(y, abs=1e-3)", ["abs"]),
+        ("np.allclose(x, y)", "np.allclose(x, y, rtol=TOL)", ["rtol"]),
+        ("close(x, y)", "close(x, y, atol=1e-9)", ["atol"]),
+        ("np.allclose(x, y)", "np.allclose(x, y + 0, rtol=1e-3)", ["rtol"]),
+        ("np.allclose(x, y)", "np.allclose(x, y, **opts)", ["atol", "rtol"]),
+        ("np.allclose(x, y, atol=0.0, **{})", 'np.allclose(x, y, atol=0.0, **{}, **{"rtol": 1e-3})', ["rtol"]),
+        ("np.allclose(x, y, **opts)", "np.allclose(x, y, rtol=1e-3, **opts)", ["rtol"]),
+        ("np.allclose(x, y, **opts)", "np.allclose(x, y, **more)", ["atol", "rtol"]),
+        ("np.allclose(x, y, **opts)", "np.allclose(x, y)", ["atol", "rtol"]),
+        ("np.allclose(x, y)", "ac(x, y, rtol=1e-3)", ["rtol"]),
+        ("np.allclose(x, y)", "np.isclose(x, y, rtol=1e-3).all()", ["rtol"]),
+    ],
+    ids=[
+        "beside-another",
+        "assert-allclose",
+        "approx-abs",
+        "not-a-number",
+        "unknown-function",
+        "edited",
+        "mapping",
+        "second-mapping",
+        "beside-a-mapping",
+        "other-mapping",
+        "mapping-dropped",
+        "aliased",
+        "renamed",
+    ],
+)
+def test_a_tolerance_added_to_a_kept_call_is_compared_with_the_default(
+    trees: tuple[Path, Path], base: str, head: str, keys: list[str]
+) -> None:
+    """A tolerance a call gains replaces the function's default, and is an item when looser."""
+    items = _added_keyword(trees, f"    assert {base}\n", f"    assert {head}\n")
+    assert items == [f"tolerance-loosened: tests/test_two.py::test_two {key}" for key in keys]
+
+
+def test_a_tolerance_added_to_one_of_two_identical_calls_is_an_item(trees: tuple[Path, Path]) -> None:
+    """A copy of a call that gains the tolerance the other copy has is still compared with the default."""
+    base = "    assert np.allclose(x, y, rtol=1e-3)\n    assert np.allclose(x, y)\n"
+    head = "    assert np.allclose(x, y, rtol=1e-3)\n    assert np.allclose(x, y, rtol=1e-3)\n"
+    assert _added_keyword(trees, base, head) == ["tolerance-loosened: tests/test_two.py::test_two rtol"]
+
+
+@pytest.mark.parametrize(
+    ("base", "head"),
+    [
+        ("np.allclose(x, y, atol=0.0)", "np.allclose(x, y, atol=0.0, rtol=1e-9)"),
+        ("np.allclose(x, y)", "np.allclose(x, y, rtol=1e-5)"),
+        ("np.testing.assert_allclose(x, y)", "np.testing.assert_allclose(x, y, atol=0)"),
+        ("x == pytest.approx(y)", "x == pytest.approx(y, rel=1e-9)"),
+        ("np.allclose(x, y)", "np.allclose(x, y + 0)"),
+        ("np.allclose(x, y, **opts)", "np.allclose(x, y, **opts)"),
+        ("np.allclose(x, y, **opts)", "np.allclose(x + 0, y, **opts)"),
+        ("make(x, **opts)", "make(x)"),
+        ("np.allclose(x, y)", "ac(x, y, rtol=1e-5)"),
+    ],
+    ids=[
+        "stricter",
+        "the-default",
+        "assert-allclose-zero",
+        "approx-rel",
+        "edited-without",
+        "mapping-kept",
+        "mapping-kept-on-edit",
+        "mapping-dropped-unknown-function",
+        "aliased-default",
+    ],
+)
+def test_a_tolerance_added_no_looser_than_the_default_is_not_an_item(
+    trees: tuple[Path, Path], base: str, head: str
+) -> None:
+    """A tolerance a call gains no looser than its default, or mappings it keeps, is not an item.
+
+    Dropping a mapping from a function whose defaults are not known is not followed either.
+    """
+    assert _added_keyword(trees, f"    assert {base}\n", f"    assert {head}\n") == []
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "items"),
+    [
+        ("opts = {}", 'opts = {"rtol": 1e-3}', ["rtol"]),
+        ("opts = dict()", "opts = dict(rtol=1e-3)", ["rtol"]),
+        ('opts = {"rtol": 1e-9}', 'opts = {"rtol": 1e-3}', ["rtol"]),
+        ('opts = {"rtol": 1e-9}', "opts = {}", ["rtol"]),
+        ('opts = {"rtol": 1e-3}', 'opts = {"rtol": 1e-9}', []),
+        ('opts = {"a": 1}', 'opts = {"a": 2, "b": 3}', []),
+        ("opts = {**more}", 'opts = {**more, "rtol": 1e-3}', ["rtol"]),
+        ("more = {}\n    opts = {**more}", 'more = {"rtol": 1e-3}\n    opts = {**more}', ["rtol"]),
+        ("opts = {}", "opts = {make: 1e-3}", ["abs", "atol", "rel", "rtol"]),
+        ("opts = {}", 'opts = {k: v for k, v in [("rtol", 1e-3)]}', ["abs", "atol", "rel", "rtol"]),
+    ],
+    ids=[
+        "key-added",
+        "keyword-added",
+        "raised",
+        "removed",
+        "lowered",
+        "other-keys",
+        "merged",
+        "through-another-mapping",
+        "computed-key",
+        "comprehension",
+    ],
+)
+def test_a_tolerance_in_a_mapping_passed_elsewhere_is_compared(
+    trees: tuple[Path, Path], old: str, new: str, items: list[str]
+) -> None:
+    """A mapping bound to a name and passed as ``**opts`` is followed like a call that sets it."""
+    call = "    assert np.allclose(x, y, atol=0.0, **opts)\n"
+    found = _added_keyword(trees, f"    {old}\n{call}", f"    {new}\n{call}")
+    assert found == [f"tolerance-loosened: tests/test_two.py::test_two {key}" for key in items]
+
+
+@pytest.mark.parametrize(
+    ("helper", "call", "where"),
+    [
+        ("@pytest.fixture\ndef opts():\n    return {}", "**opts", "tests/conftest.py::opts"),
+        ("def make():\n    return {}", "**make()", "tests/conftest.py::make"),
+    ],
+    ids=["fixture", "helper"],
+)
+def test_a_tolerance_in_a_mapping_returned_from_another_file_is_compared(
+    trees: tuple[Path, Path], helper: str, call: str, where: str
+) -> None:
+    """A fixture or helper whose mapping a test in another file passes as ``**name`` is followed."""
+    for root in trees:
+        _write(
+            root,
+            "tests/test_two.py",
+            f"import numpy as np\n\n\ndef test_two(x, y, opts):\n    assert np.allclose(x, y, {call})\n",
+        )
+    for root, value in zip(trees, ("{}", '{"rtol": 1e-3}'), strict=True):
+        _write(root, "tests/conftest.py", "import pytest\n\n\n" + helper.replace("{}", value) + "\n")
+    assert _items(trees) == [f"tolerance-loosened: {where} rtol"]
+
+
+@pytest.mark.parametrize(
+    ("helper", "where"),
+    [("def make():\n    return {}", "make"), ("make = lambda: {}", "<module>")],
+    ids=["function", "lambda"],
+)
+def test_a_tolerance_in_a_helper_s_mapping_in_the_same_file_is_compared(
+    trees: tuple[Path, Path], helper: str, where: str
+) -> None:
+    """A helper whose mapping a test passes as ``**make()`` is followed."""
+    for root, value in zip(trees, ("{}", '{"rtol": 1e-3}'), strict=True):
+        _write(
+            root,
+            "tests/test_two.py",
+            "import numpy as np\n\n\n" + helper.replace("{}", value) + "\n\n\n"
+            "def test_two(x, y):\n    assert np.allclose(x, y, atol=0.0, **make())\n",
+        )
+    assert _items(trees) == [f"tolerance-loosened: tests/test_two.py::{where} rtol"]
+
+
+@pytest.mark.parametrize(
+    ("imports", "items"),
+    [
+        ("from helpers import OPTS", ["tolerance-loosened: tests/helpers.py::<module> rtol"]),
+        ("from helpers import *", ["tolerance-loosened: tests/helpers.py::<module> rtol"]),
+        ("OPTS = {}", []),
+        ("from other import OPTS", []),
+    ],
+    ids=["imported", "star-imported", "same-name-in-another-file", "imported-from-another-module"],
+)
+def test_a_module_s_mapping_is_followed_where_another_file_imports_and_passes_it(
+    trees: tuple[Path, Path], imports: str, items: list[str]
+) -> None:
+    """A module-level mapping another file passes as ``**name`` counts only when it imports it from there."""
+    for root, value in zip(trees, ("1e-9", "1e-3"), strict=True):
+        _write(root, "tests/other.py", "OPTS = {}\n")
+        _write(root, "tests/helpers.py", f'OPTS = {{"rtol": {value}}}\n')
+        _write(
+            root,
+            "tests/test_two.py",
+            f"import numpy as np\n\n{imports}\n\n\ndef test_two(x, y):\n    assert np.allclose(x, y, **OPTS)\n",
+        )
+    assert _items(trees) == items
+
+
+def test_a_module_s_dict_call_another_file_imports_and_passes_is_compared(trees: tuple[Path, Path]) -> None:
+    """A module-level ``dict(...)`` is followed like a module-level ``{...}``."""
+    for root, value in zip(trees, ("1e-9", "1e-3"), strict=True):
+        _write(root, "tests/helpers.py", f"OPTS = dict(rtol={value})\n")
+        _write(
+            root,
+            "tests/test_two.py",
+            "import numpy as np\n\nfrom helpers import OPTS\n\n\n"
+            "def test_two(x, y):\n    assert np.allclose(x, y, **OPTS)\n",
+        )
+    assert _items(trees) == ["tolerance-loosened: tests/helpers.py::<module> rtol"]
+
+
+@pytest.mark.parametrize(
+    ("helper", "where"),
+    [("def make():\n    return {}", "make"), ("make = lambda: {}", "<module>")],
+    ids=["function", "lambda"],
+)
+def test_a_helper_imported_under_another_name_is_followed(trees: tuple[Path, Path], helper: str, where: str) -> None:
+    """A helper a test imports as ``options`` and passes as ``**options()`` is followed under its own name."""
+    for root, value in zip(trees, ('{"rtol": 1e-9}', '{"rtol": 1e-3}'), strict=True):
+        _write(root, "tests/helpers.py", helper.replace("{}", value) + "\n")
+        _write(
+            root,
+            "tests/test_two.py",
+            "import numpy as np\n\nfrom helpers import make as options\n\n\n"
+            "def test_two(x, y):\n    assert np.allclose(x, y, **options())\n",
+        )
+    assert _items(trees) == [f"tolerance-loosened: tests/helpers.py::{where} rtol"]
+
+
+@pytest.mark.parametrize(
+    ("head", "items"),
+    [
+        (('strict = {"rtol": 1e-3}', 'loose = {"rtol": 1e-9}'), ["rtol"]),
+        (('loose = {"rtol": 1e-3}', 'strict = {"rtol": 1e-9}'), []),
+    ],
+    ids=["values-swapped", "lines-swapped"],
+)
+def test_mappings_bound_to_different_names_are_not_taken_for_each_other(
+    trees: tuple[Path, Path], head: tuple[str, str], items: list[str]
+) -> None:
+    """Swapping the tolerances of two bound mappings loosens the one that gets the larger value."""
+    calls = "    assert np.allclose(x, y, **strict)\n    assert np.allclose(a, b, **loose)\n"
+    base = '    strict = {"rtol": 1e-9}\n    loose = {"rtol": 1e-3}\n'
+    found = _added_keyword(trees, base + calls, "".join(f"    {line}\n" for line in head) + calls)
+    assert found == [f"tolerance-loosened: tests/test_two.py::test_two {key}" for key in items]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '@pytest.fixture\ndef payload():\n    return {"rtol": {}}\n',
+        (
+            "def test_one(x, y, opts):\n    assert np.allclose(x, y, **opts)\n\n\n"
+            'def test_two():\n    opts = {"rtol": {}}\n    assert opts\n'
+        ),
+    ],
+    ids=["fixture-never-passed", "same-name-in-another-function"],
+)
+def test_a_mapping_passed_nowhere_it_is_bound_is_not_followed(trees: tuple[Path, Path], text: str) -> None:
+    """A fixture no test passes as ``**name``, or a name passed so only by another function, is data."""
+    for root, value in zip(trees, ("1e-9", "1e-3"), strict=True):
+        _write(root, "tests/test_two.py", "import numpy as np\nimport pytest\n\n\n" + text.replace("{}", value))
+    assert _items(trees) == []
+
+
+@pytest.mark.parametrize(
+    ("base", "head"),
+    [
+        ('payload = {"rtol": 1e-9}', 'payload = {"rtol": 1e-3}'),
+        ('payload = {"a": 1}', 'payload = {"a": 1, "rel": 2}'),
+        ("payload = dict(more)", "payload = dict(more, rtol=1e-3)"),
+    ],
+    ids=["raised", "gained", "gained-by-dict"],
+)
+def test_a_mapping_that_never_reaches_a_call_is_not_followed(trees: tuple[Path, Path], base: str, head: str) -> None:
+    """Data that only happens to have a tolerance's name as a key is not a tolerance."""
+    assert _added_keyword(trees, f"    {base}\n    assert payload\n", f"    {head}\n    assert payload\n") == []
+    for root, line in zip(trees, (base, head), strict=True):
+        _write(root, "tests/test_two.py", f"{line}\n\n\ndef test_two():\n    assert payload\n")
+    assert _items(trees) == []
+
+
+def test_a_new_call_to_another_function_does_not_take_an_edited_call_s_place(trees: tuple[Path, Path]) -> None:
+    """An edited call is paired with its own function's new call before another tolerance function's."""
+    base = "    assert np.allclose(x, y)\n"
+    head = "    assert np.allclose(x + an_unrelated_long_expression, y, equal_nan=True)\n"
+    head += "    assert np.isclose(x, y, rtol=1e-3).all()\n"
+    assert _added_keyword(trees, base, head) == []
+
+
+def test_an_added_assertion_with_a_tolerance_is_not_an_item(trees: tuple[Path, Path]) -> None:
+    """A new call's tolerance replaces nothing, beside a call that keeps passing none."""
+    base = "    assert np.allclose(x, y)\n"
+    head = "    assert np.allclose(x, y)\n    assert np.allclose(x, 3, rtol=1e-2)\n"
+    assert _added_keyword(trees, base, head) == []
+
+
 def test_a_removed_assertion_in_a_helper_is_an_item(trees: tuple[Path, Path]) -> None:
     """A removed assertion in a helper is an item."""
     _edit(trees, "tests/test_grid.py", "    assert np.allclose(a, b, rtol=0.0, atol=1e-12)\n", "    pass\n")
