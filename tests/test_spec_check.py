@@ -1755,6 +1755,18 @@ INNER_OFF = 'class TestOuter:\n    class TestInner:\n        def test_off(self):
         ("import sys\n", 'sys._getframe(0).f_locals\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
         ("import sys\n", 'sys._getframe(0).f_builtins\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
         ("", 'type.__delattr__\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        (
+            "",
+            'run = lambda: later()\n\n\ndef later():\n    exec("x = 1")\n\n\nrun()\n\n\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import sys\nfrom pytest import mark\n",
+            "class Helper:\n    def __init__(self):\n"
+            + '        setattr(sys.modules[__name__], "mark", pytest.fixture(autouse=True))\n\n\n'
+            + 'Helper()\n\n\n@mark\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
     ],
     ids=[
         "autouse-fixture",
@@ -1820,6 +1832,8 @@ INNER_OFF = 'class TestOuter:\n    class TestInner:\n        def test_off(self):
         "frame-locals",
         "frame-builtins",
         "delattr-slot",
+        "function-named-above-its-definition",
+        "constructor-run-on-import",
     ],
 )
 def test_a_skip_in_an_added_test_pytest_may_not_collect_is_an_item(
