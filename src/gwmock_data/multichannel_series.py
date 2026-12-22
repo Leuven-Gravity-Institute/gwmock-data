@@ -88,7 +88,7 @@ class MultichannelTimeSeries:
         self.channels: list[str | None] = [None] * data.shape[0]
         self.num_of_channels = data.shape[0]
         self.dtype = data.dtype
-        self.metadata = {}
+        self.metadata: dict[str, Any] = {}
 
     def __len__(self) -> int:
         """Get the number of channels in the time series.
@@ -471,7 +471,8 @@ class MultichannelTimeSeries:
             )
             return
 
-        coa_time = (chunk.metadata.get("injection_parameters") or {}).get("coa_time")
+        parameters: dict[str, Any] = chunk.metadata.get("injection_parameters") or {}
+        coa_time = parameters.get("coa_time")
         logger.warning(
             "Discarding %.3f s (%d samples, %.2f%% of its unweighted strain-squared energy) of the "
             "signal with coa_time %s: it "
@@ -594,7 +595,7 @@ class MultichannelTimeSeries:
                 remaining_ts.append(remaining_chunk)
         return MultichannelTimeSeriesList(remaining_ts)
 
-    def to_json_dict(self) -> dict:
+    def to_json_dict(self) -> dict[str, Any]:
         """Convert the MultichannelTimeSeries to a JSON-serializable dictionary.
 
         Assume the unit
@@ -640,7 +641,7 @@ class MultichannelTimeSeries:
         }
 
     @classmethod
-    def from_json_dict(cls, json_dict: dict) -> MultichannelTimeSeries:
+    def from_json_dict(cls, json_dict: dict[str, Any]) -> MultichannelTimeSeries:
         """Create a MultichannelTimeSeries object from a JSON-serializable dictionary.
 
         Args:

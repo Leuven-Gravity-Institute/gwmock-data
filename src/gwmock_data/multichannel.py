@@ -6,7 +6,7 @@ import dataclasses
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -86,7 +86,7 @@ class DetectorStrainStack:
             raise ValueError("detector_names and channels must have the same length.")
         if len(set(detector_names)) != len(detector_names):
             raise ValueError("detector_names must be unique.")
-        native = []
+        native: list[TimeSeries] = []
         for i, s in enumerate(channels):
             try:
                 native.append(as_timeseries(s))
@@ -282,7 +282,7 @@ class DetectorStrainStack:
         if format == "hdf5":
             root = hdf5.read(path)
             names = list(root.members)
-            ordered_names = names
+            ordered_names: list[str] = names
 
             order_raw = root.attrs.get(_HDF5_STACK_ORDER_ATTR)
             if order_raw is not None:
@@ -291,15 +291,15 @@ class DetectorStrainStack:
                 except (TypeError, ValueError):
                     candidate = None
 
+                stored: list[Any] = candidate if isinstance(candidate, list) else []
                 if (
-                    isinstance(candidate, list)
-                    and all(isinstance(n, str) for n in candidate)
-                    and len(set(candidate)) == len(candidate)
-                    and set(candidate) == set(names)
+                    all(isinstance(n, str) for n in stored)
+                    and len(set(stored)) == len(stored)
+                    and set(stored) == set(names)
                 ):
-                    ordered_names = candidate
+                    ordered_names = stored
 
-            channels = []
+            channels: list[TimeSeries] = []
             for name in ordered_names:
                 ds = root.members[name]
                 if isinstance(ds, hdf5.Group):

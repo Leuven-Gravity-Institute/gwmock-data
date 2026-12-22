@@ -262,7 +262,7 @@ class _File:
     def group(self, group: Group) -> tuple[int, int, int]:
         """Place a group and everything in it; return its object header, B-tree and local heap addresses."""
         names = sorted(group.members, key=lambda name: name.encode("utf-8"))
-        children = []
+        children: list[tuple[str, int, tuple[int, int] | None]] = []
         for name in names:
             member = group.members[name]
             if _is_group(member):
@@ -273,7 +273,7 @@ class _File:
 
         # Local heap: the empty name at offset 0, then every member name, each null-terminated and padded.
         heap_data = b"\0" * 8
-        name_offsets = []
+        name_offsets: list[int] = []
         for name, _, _ in children:
             name_offsets.append(len(heap_data))
             heap_data += _pad8(name.encode("utf-8") + b"\0")
