@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -333,6 +334,15 @@ class TestPyCBC:
         """A multi-row series has no PyCBC ``TimeSeries`` counterpart."""
         with pytest.raises(ValueError, match="one-dimensional"):
             TimeSeries(np.zeros((2, 3)), t0=0.0, sample_rate=1.0).to_pycbc()
+
+    def test_a_pycbc_series_without_a_start_time_is_refused(self):
+        """A PyCBC series built with ``epoch=None`` has no start time, and none is made up for it."""
+        series = SimpleNamespace(numpy=lambda: np.zeros(4), start_time=None, sample_rate=4.0)
+        with pytest.raises(ValueError, match="has none"):
+            TimeSeries.from_pycbc(series)
+        series.start_time = np.float64(0.0)  # a start time of zero is one
+        converted = TimeSeries.from_pycbc(series)
+        assert (converted.t0, converted.sample_rate) == (0.0, 4.0)
 
 
 class TestMissingExtras:

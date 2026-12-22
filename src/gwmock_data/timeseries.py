@@ -30,7 +30,7 @@ import math
 import sys
 import threading
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 
     import gwpy.timeseries
     import pycbc.types
+    from astropy.units import Quantity
 
 __all__ = ["TimeSeries", "as_timeseries", "register_pytree"]
 
@@ -303,7 +304,7 @@ class TimeSeries:
             ValueError: If the GWpy series is irregularly sampled.
         """
         try:
-            sample_rate = series.sample_rate.to_value("Hz")
+            sample_rate = series.sample_rate.to("Hz").value
         except AttributeError as exc:
             # GWpy has no sample rate for a series built from an explicit, irregular times array.
             raise ValueError(
@@ -312,7 +313,7 @@ class TimeSeries:
         unit = series.unit.to_string() if series.unit is not None else ""
         return cls(
             series.value,
-            t0=series.t0.to_value("s"),
+            t0=cast("Quantity", series.t0).to("s").value,
             sample_rate=sample_rate,
             name=None if series.name is None else str(series.name),
             unit=unit or None,
@@ -336,10 +337,17 @@ class TimeSeries:
     def from_pycbc(
         cls, series: pycbc.types.TimeSeries, *, name: str | None = None, unit: str | None = None
     ) -> TimeSeries:
-        """Return a series with the samples and timing of a PyCBC ``TimeSeries``."""
+        """Return a series with the samples and timing of a PyCBC ``TimeSeries``.
+
+        Raises:
+            ValueError: If the PyCBC series has no start time (it was built with ``epoch=None``).
+        """
+        start_time = series.start_time
+        if start_time is None:
+            raise ValueError("a TimeSeries needs a start time; this PyCBC series has none (its epoch is None).")
         return cls(
             np.asarray(series.numpy()),
-            t0=float(series.start_time),
+            t0=float(start_time),
             sample_rate=float(series.sample_rate),
             name=name,
             unit=unit,

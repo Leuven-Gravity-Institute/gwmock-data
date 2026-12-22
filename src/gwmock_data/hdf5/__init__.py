@@ -39,15 +39,15 @@ class Dataset:
     """
 
     data: Any
-    attrs: dict[str, Any] = field(default_factory=dict)
+    attrs: dict[str, Any] = field(default_factory=dict[str, Any])
 
 
 @dataclass
 class Group:
     """An HDF5 group: named members (groups or datasets) and attributes. The file itself is the root group."""
 
-    members: dict[str, Group | Dataset] = field(default_factory=dict)
-    attrs: dict[str, Any] = field(default_factory=dict)
+    members: dict[str, Group | Dataset] = field(default_factory=dict[str, "Group | Dataset"])
+    attrs: dict[str, Any] = field(default_factory=dict[str, Any])
 
 
 def _h5py() -> Any | None:
@@ -202,20 +202,20 @@ def read(
         )
     if h5py is not None:
         with h5py.File(Path(path), "r") as handle:
-            return _read_tree(handle, lambda item: isinstance(item, h5py.Group), members, data=data)
+            return _read_tree(handle, h5py.Group, members, data=data)
     pyfive = importlib.import_module("pyfive")
     with pyfive.File(str(path)) as handle:
-        return _read_tree(handle, lambda item: isinstance(item, pyfive.Group), members, data=data)
+        return _read_tree(handle, pyfive.Group, members, data=data)
 
 
-def _read_tree(handle: Any, is_group: Any, only: Iterable[str] | None = None, *, data: bool = True) -> Group:
-    """Copy an open h5py or pyfive group, recursively, into a :class:`Group`; at the top, only ``only``."""
+def _read_tree(handle: Any, group_type: type, only: Iterable[str] | None = None, *, data: bool = True) -> Group:
+    """Copy an open h5py or pyfive group, a ``group_type``, recursively into a :class:`Group`; at the top, only ``only``."""
     names = list(handle) if only is None else [name for name in dict.fromkeys(only) if name in handle]
     members: dict[str, Group | Dataset] = {}
     for name in names:
         item = handle[name]
-        if is_group(item):
-            members[name] = _read_tree(item, is_group, data=data)
+        if isinstance(item, group_type):
+            members[name] = _read_tree(item, group_type, data=data)
         else:
             samples = _value(item[()]) if data else None
             members[name] = Dataset(samples, {key: _value(value) for key, value in item.attrs.items()})
@@ -274,7 +274,7 @@ def update_attrs(path: str | Path, attrs: Mapping[str, Mapping[str, Any]], *, ba
         )
     if h5py is not None:
         with h5py.File(Path(path), "r+") as handle:
-            found = {}
+            found: dict[str, Any] = {}
             for member, parts in targets.items():
                 if parts and "/".join(parts) not in handle:
                     raise KeyError(f"The file has no member {member!r}.")

@@ -59,7 +59,7 @@ def read_hdf5(path: str | Path) -> dict[str, TimeSeries]:
         TypeError: If a member is a group rather than a dataset.
         ValueError: If a dataset lacks the ``x0`` or ``dx`` attribute, or its time unit is not seconds.
     """
-    result = {}
+    result: dict[str, TimeSeries] = {}
     for key, dataset in hdf5.read(Path(path)).members.items():
         if isinstance(dataset, hdf5.Group):
             raise TypeError(f"{key!r} is a group, not a time series dataset.")
