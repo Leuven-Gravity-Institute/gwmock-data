@@ -59,6 +59,13 @@
         },
         {
             "matchManagers": ["github-actions"],
+            "matchPackageNames": ["isaac-cf-wong/suiteguard"],
+            "description": "The commit of suiteguard is the version that judges pull requests, so moving it has to be declared in tests/spec_changes.toml. Keep it out of the group and do not merge it automatically.",
+            "groupName": "suiteguard",
+            "automerge": false
+        },
+        {
+            "matchManagers": ["github-actions"],
             "matchUpdateTypes": ["major"],
             "enabled": false
         },
