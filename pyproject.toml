@@ -114,6 +114,22 @@ src = ["src"]
 tests = ["tests"]
 record = "tests/spec_changes.toml"
 
+[tool.suiteguard.spec]
+# suiteguard (.github/workflows/suiteguard.yml) runs the same three checks as the scripts above and
+# is to replace them. Until then, keep these three tables equal to the three above.
+src = ["src"]
+tests = ["tests"]
+record = "tests/spec_changes.toml"
+
+[tool.suiteguard.base-tests]
+protected = ["tests"]
+plugins = ["pytest_cov", "pytest_mock"]
+sync-args = ["--group", "dev"]
+
+[tool.suiteguard.coverage]
+baseline = "tests/coverage_baseline.json"
+floor = 95.0
+
 [tool.pyright]
 # Needs the pycbc extra installed: a type from a missing package is unknown, which hides errors.
 include = ["src/gwmock_data"]
