@@ -90,20 +90,30 @@ Items, by kind:
     class is judged too. A name is judged by what the module binds it to at its top level: an
     import, an assignment such as ``needs = pytest.mark.skipif(...)``, or a class; a name bound
     more than once is judged by every binding, and so is one that code run on import declares
-    ``global`` or stores an attribute of. That code is the module's top level, class bodies,
+    ``global``. That code is the module's top level, class bodies,
     decorators, defaults and annotations, and every function or class of the module whose name it
     reads (``helper()``, ``Helper().go()``), and so on. Nothing is taken as collected in a module
     with a star import from anything but pytest or unittest, nor in one where that code may change
     names at run time: it reads ``exec``, ``eval``, ``setattr``, ``delattr``, ``globals``,
     ``locals``, ``vars``, ``__import__``, ``importlib.import_module``, ``sys.modules`` or
-    ``builtins``, however imported or aliased, a frame's ``f_globals``, a ``__dict__`` or a
-    ``__setattr__``, or ``getattr`` of one of these by its written name. A base must be
+    ``builtins``, however imported or aliased, a frame's or a function's globals, a ``__dict__``,
+    a ``__setattr__`` or a class's bases or subclasses, or ``getattr`` of one of these by its
+    written name; or it lets go of ``pytest``, ``unittest``, ``pytest.mark`` or a unittest
+    ``TestCase``: passes it to a call, returns it, puts it in a container, sets an attribute of it
+    or names it in a string passed to a call, whatever is then done with it
+    (``operator.methodcaller("__setattr__", "mark", f)(pytest)``); or it imports the module itself.
+    A test or class that code reads
+    as a value, other than to call a function or as a base, may be changed the same way and is not
+    taken as collected either. A base must be
     ``object``, a unittest ``TestCase`` or a class of the module that passes the same test. So a
     test on an imported mixin, with a non-mark decorator (``hypothesis.given``,
     ``unittest.mock.patch``) or a mark imported from another module, a test defined twice or bound
     again by a loop, or a unittest ``TestCase`` with its own ``__init__``, is taken for a helper,
-    although pytest collects it. Not seen: an attribute ``getattr`` reaches by a computed name, and
-    what other modules, plugins or ``conftest.py`` files do to a test module's names.
+    although pytest collects it, and so is every test of a module that names a class on import one
+    of whose methods, called or not, reads ``globals`` or the like. Not seen: an attribute ``getattr`` reaches by a computed name, an
+    object a library finds by itself (``gc.get_objects()``), and what other modules, plugins or
+    ``conftest.py`` files do to a test module's names, also when it calls or is decorated by them.
+    Such code can turn a new test into a fixture that skips every test of the module, unreported.
 ``hook-changed: <file>::<function>``
     A pytest hook under the test directories (a function or method named ``pytest_*``, or marked
     with ``hookimpl``) was added, removed or changed, compared by syntax tree: a hook can deselect,
@@ -389,8 +399,8 @@ class _Function:
         #: See _collected.
         self.marked_only = True
         #: Whether nothing may change it after its definition: the module (at its top) or the class
-        #: around it binds its name only by that definition, and no code run on import stores an
-        #: attribute of that name (see _top_level_names).
+        #: around it binds its name only by that definition, and no code run on import reads that
+        #: name as a value (see _top_level_names and _values_read).
         self.settled = True
         #: For a class, each base as what it may stand for (see _top_level_meanings), and the names
         #: its body binds. See _plain_class.
@@ -622,6 +632,9 @@ def _top_import(node: ast.Import | ast.ImportFrom) -> list[tuple[str, _TopBindin
     return pairs
 
 
+#: What defines a function or class.
+_DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
 #: Calls that may bind any name of a module, or of a class body, at run time.
 _DYNAMIC = [
     ["exec"],
@@ -636,27 +649,46 @@ _DYNAMIC = [
 ]
 
 #: Attributes that reach a namespace, or the means to change one, without naming one of _DYNAMIC:
-#: a frame's globals (``sys._getframe().f_globals``), a ``__dict__``, ``type.__setattr__``.
-_DYNAMIC_ATTRIBUTES = frozenset({"f_globals", "f_locals", "f_builtins", "__dict__", "__setattr__", "__delattr__"})
+#: a frame's globals (``sys._getframe().f_globals``), a ``__dict__``, ``type.__setattr__``; or that
+#: reach a class from another without naming it (``Base.__subclasses__()``).
+_DYNAMIC_ATTRIBUTES = frozenset(
+    {
+        "f_globals",
+        "f_locals",
+        "f_builtins",
+        "__dict__",
+        "__setattr__",
+        "__delattr__",
+        "__globals__",
+        "__subclasses__",
+        "__base__",
+        "__bases__",
+        "__mro__",
+        "mro",
+    }
+)
 
 #: The attribute names ``getattr`` may reach one of _DYNAMIC, ``sys.modules`` or _DYNAMIC_ATTRIBUTES by.
 _DYNAMIC_NAMES = frozenset({called[-1] for called in _DYNAMIC} | {"modules"} | _DYNAMIC_ATTRIBUTES)
 
 
-def _top_level_names(tree: ast.Module) -> _TopNames:
+def _top_level_names(tree: ast.Module, own: str) -> _TopNames:
     """Every way the module binds each name at its top level, for judging decorators and bases.
 
     Each binding is ``("import", dotted name)`` for an import, ``("alias", dotted name)`` for an
     assignment of a dotted name or of a call to one (``needs = pytest.mark.skipif(...)`` stands for
     ``pytest.mark.skipif``), ``("class", [name])`` for a class definition, and None for anything
     else: a ``def``, another value, a target bound by a loop, ``with``, ``except`` or ``match``, a
-    relative import, and a name code run on import (see _run_on_import) declares ``global`` or
-    stores an attribute of (``TestA.__init__ = f``). Function and class bodies bind nothing else
-    here. A star import of pytest or unittest binds their skip, ``raises``, ``warns`` and ``mark``
-    names. The second value says any name may be bound otherwise: by a star import of another
-    module, or by code run on import that may change names at run time (see _dynamic).
+    relative import, and a name code run on import (see _run_on_import) declares ``global``.
+    Function and class bodies bind nothing else here. A star import of pytest or unittest binds their skip, ``raises``, ``warns`` and ``mark``
+    names. A definition of the module whose name code run on import reads as a value (see
+    _values_read) is bound to None too, since what gets the value may change it. The second value
+    says any name may be bound otherwise: by a star import of another module, or by code run on
+    import that may change names at run time (see _dynamic), lets go of pytest or unittest (see
+    _hands_over) or imports the module itself, named *own* (see _imports_itself).
     """
     names: dict[str, list[_TopBinding]] = {}
+    followed: set[int] = set()  # the imports and the assigned values whose names are bound here
 
     def bind(name: str, value: _TopBinding) -> None:
         names.setdefault(name, []).append(value)  # each binding, so a name bound twice the same way shows
@@ -668,6 +700,7 @@ def _top_level_names(tree: ast.Module) -> _TopNames:
             bind(node.name, ("class", [node.name]) if isinstance(node, ast.ClassDef) else None)
             pending += node.decorator_list  # a ``:=`` there binds at the top level
         elif isinstance(node, ast.Import | ast.ImportFrom):
+            followed.add(id(node))
             for name, binding in _top_import(node):
                 bind(name, binding)
         elif isinstance(node, ast.AnnAssign) and node.value is None:
@@ -677,6 +710,7 @@ def _top_level_names(tree: ast.Module) -> _TopNames:
             for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
                 if isinstance(target, ast.Name):
                     bind(target.id, ("alias", dotted) if dotted else None)
+                    followed.add(id(node.value))
                 else:
                     pending.append(target)
             pending.append(node.value)
@@ -686,10 +720,13 @@ def _top_level_names(tree: ast.Module) -> _TopNames:
                 bind(name, None)
             pending += ast.iter_child_nodes(node)
     run = _run_on_import(tree)
-    for rebound in _rebound_anywhere(run):
+    defined = {node.name for node in tree.body if isinstance(node, _DEFINITIONS)}
+    for rebound in [*_declared_global(run), *(defined & _values_read(run)[0])]:
         bind(rebound, None)
     unknown_star = bool(names.pop("*", None))
-    return names, unknown_star or any(_dynamic(node, names) for node in run)
+    unknown = unknown_star or any(_dynamic(node, names) for node in run) or _hands_over(run, names, followed)
+    unknown |= _imports_itself(run, own)
+    return names, unknown
 
 
 def _run_on_import(tree: ast.Module) -> list[ast.AST]:
@@ -707,16 +744,12 @@ def _run_on_import(tree: ast.Module) -> list[ast.AST]:
             defs.setdefault(node.name, []).append(node)
     pending: list[ast.AST] = list(tree.body)
     whole: set[int] = set()  # the functions whose bodies run
-    done: set[tuple[int, bool]] = set()
     found: list[ast.AST] = []
     while pending:
         node = pending.pop()
-        if (id(node), id(node) in whole) in done:
-            continue
-        done.add((id(node), id(node) in whole))
         found.append(node)
         read = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""
-        for entered in defs.pop(read, []):
+        for entered in defs.pop(read, []):  # each once, so the walk ends however they name each other
             whole |= {id(inner) for inner in ast.walk(entered)}
             pending += entered.body
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and id(node) not in whole:
@@ -726,15 +759,107 @@ def _run_on_import(tree: ast.Module) -> list[ast.AST]:
     return found
 
 
-def _rebound_anywhere(run: list[ast.AST]) -> list[str]:
-    """The names code run on import (*run*) declares ``global``, or stores an attribute of (``TestA.x = f``)."""
-    names: list[str] = []
+def _declared_global(run: list[ast.AST]) -> list[str]:
+    """The names code run on import (*run*) declares ``global``."""
+    return [name for node in run if isinstance(node, ast.Global) for name in node.names]
+
+
+def _imports_itself(run: list[ast.AST], own: str) -> bool:
+    """Whether code run on import (*run*) imports the module named *own*, itself, and so may set its names."""
+    parts: list[str] = []
     for node in run:
-        if isinstance(node, ast.Global):
-            names += node.names
-        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
-            names += _dotted(node)[:1]
-    return names
+        if isinstance(node, ast.Import | ast.ImportFrom):
+            paths = [getattr(node, "module", None) or "", *(alias.name for alias in node.names)]
+            parts += [part for path in paths for part in path.split(".")]
+    return own in parts
+
+
+def _definition_parts(node: ast.AST) -> list[ast.expr]:
+    """The decorators and bases of a definition; nothing for any other node."""
+    if not isinstance(node, _DEFINITIONS):
+        return []
+    return [*node.decorator_list, *(node.bases if isinstance(node, ast.ClassDef) else [])]
+
+
+def _values_read(run: list[ast.AST]) -> tuple[set[str], set[str]]:
+    """The names, and the attribute names, code run on import (*run*) reads as values.
+
+    A decorator, a base of a class and a function that is called are not: none gives other code the
+    object to change. A class that is called is one, since its instance leads back to it.
+    """
+    classes = {node.name for node in run if isinstance(node, ast.ClassDef)}
+    used = {
+        id(node.func)
+        for node in run
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id not in classes
+    }
+    for node in run:
+        for part in _definition_parts(node):
+            used |= {id(inner) for inner in ast.walk(part)} if _dotted(part) else set()  # ``Outer`` in ``Outer.Inner``
+    read = [node for node in run if id(node) not in used and isinstance(getattr(node, "ctx", None), ast.Load)]
+    return (
+        {node.id for node in read if isinstance(node, ast.Name)},
+        {node.attr for node in read if isinstance(node, ast.Attribute)},
+    )
+
+
+def _trusted(meaning: list[str] | None) -> bool:
+    """Whether *meaning* is an object the judgement of decorators and bases relies on.
+
+    That is pytest, unittest or pytest's own package, ``pytest.mark``, or a unittest ``TestCase``.
+    """
+    return bool(meaning) and (
+        meaning in (["pytest"], ["unittest"], ["_pytest"], ["pytest", "mark"])
+        or meaning[:2] == ["_pytest", "mark"]
+        or (meaning[0] == "unittest" and meaning[-1].endswith("TestCase"))
+    )
+
+
+def _hands_over(run: list[ast.AST], names: dict[str, list[_TopBinding]], followed: set[int]) -> bool:
+    """Whether code run on import (*run*) may let something change an object _trusted names.
+
+    To change one, code needs a reference to it, however it then makes the change. So this asks
+    where one is read, not what is called: anywhere but as what an attribute is read from
+    (``pytest.mark.slow``), a decorator, a base, a value the module assigns to a name (followed as
+    an alias; *followed*, from _top_level_names) or the object of a ``getattr`` or ``hasattr`` of a
+    written name that is not itself trusted. Setting an attribute of one, importing one inside a
+    function or class under a name not followed, and naming one in a string passed to a call
+    (``pkgutil.resolve_name("pytest")``) let go of it too.
+    """
+
+    def trusted(node: ast.AST, *rest: str) -> bool:
+        return any(_trusted(meaning and [*meaning, *rest]) for meaning in _top_level_meanings(_dotted(node), names))
+
+    kept = set(followed)
+    for node in run:
+        kept |= {id(part) for part in _definition_parts(node)}
+        if isinstance(node, ast.Attribute):
+            kept.add(id(node.value))
+        elif isinstance(node, ast.Call) and _dotted(node.func) in (["getattr"], ["hasattr"]) and len(node.args) > 1:
+            name = node.args[1]
+            if isinstance(name, ast.Constant) and not trusted(node.args[0], str(name.value)):
+                kept.add(id(node.args[0]))
+
+    def lets_go(node: ast.AST) -> bool:
+        if isinstance(node, ast.Import | ast.ImportFrom):
+            return id(node) not in followed and any(
+                binding and _trusted(binding[1]) and binding[1] != [name] for name, binding in _top_import(node)
+            )
+        if isinstance(node, ast.Call):
+            passed = [*node.args, *(keyword.value for keyword in node.keywords)]
+            return any(isinstance(value, ast.Constant) and _names_root(value.value) for value in passed)
+        if not isinstance(node, ast.Name | ast.Attribute):
+            return False
+        if isinstance(node.ctx, ast.Load):
+            return id(node) not in kept and trusted(node)
+        return isinstance(node, ast.Attribute) and trusted(node.value)
+
+    return any(lets_go(node) for node in run)
+
+
+def _names_root(value: object) -> bool:
+    """Whether *value* is a string naming pytest, unittest or something in them (``"pytest.mark"``)."""
+    return isinstance(value, str) and re.fullmatch(r"(_?pytest|unittest)([.:][\w.]+)?", value) is not None
 
 
 def _dynamic(node: ast.AST, names: dict[str, list[_TopBinding]]) -> bool:
@@ -1383,7 +1508,8 @@ class _Raising:
     replacement_sites), so it is not guessed at here.
     """
 
-    def __init__(self, module: ast.Module) -> None:
+    def __init__(self, module: ast.Module, own: str = "") -> None:
+        self.own = own  # the name of the module's file, without its suffix
         self.module = module
         self._bindings = _Bindings(module)
 
@@ -1444,9 +1570,10 @@ class _TestScan(ast.NodeVisitor):
         self._raising = raising or _Raising(ast.Module(body=[], type_ignores=[]))
         self._scopes: list[ast.AST] = [self._raising.module]
         # What each name the module binds at its top level may stand for: see _top_level_names.
-        self._top_names = _top_level_names(self._raising.module)
-        # The names code run on import declares global or stores an attribute of: see _rebound_anywhere.
-        self._stored = set(_rebound_anywhere(_run_on_import(self._raising.module)))
+        self._top_names = _top_level_names(self._raising.module, self._raising.own)
+        # The names code run on import declares global (see _declared_global) or reads as a value (see _values_read), by which a nested class or test may be changed.
+        run = _run_on_import(self._raising.module)
+        self._stored = set(_declared_global(run)).union(*_values_read(run))
 
     def _resolve(self, node: ast.AST) -> list[list[str]]:
         """Every dotted name *node* may stand for.
@@ -1544,7 +1671,7 @@ class _TestScan(ast.NodeVisitor):
         names, unknown = self._top_names
         if len(self._stack) == 1:
             function.settled = not unknown and len(names[node.name]) == 1
-        else:  # bound once by the class around it, and nothing run on import stores an attribute of it
+        else:  # bound once by the class around it, and not read as a value by code run on import
             function.settled = self.functions[".".join(self._stack[:-1])].binds.count(node.name) == 1
             function.settled &= node.name not in self._stored
         if isinstance(node, ast.ClassDef):
@@ -1708,7 +1835,7 @@ def scan_tests(path: Path, label: str, spread: tuple[set[str], set[tuple[str, st
         _module_bindings(tree),
         _symbol_table(path.read_bytes(), label),
         mappings,
-        raising=_Raising(tree),
+        raising=_Raising(tree, path.stem),
     )
     scan.visit(tree)
     return scan
