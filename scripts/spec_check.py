@@ -830,8 +830,8 @@ def _hands_over(run: list[ast.AST], names: dict[str, list[_TopBinding]], followe
     name not followed, let go of it too.
 
     A library can also find one by its name. So a string that names one lets go of it wherever it is
-    written, or as a keyword (see _names_trusted), and so does an attribute ``mark`` of anything not known to be
-    pytest, by which a module found under a computed name would be changed.
+    written, or as a keyword (see _names_trusted), and so does an attribute ``mark`` of anything not
+    known to be pytest, by which a module found under a computed name would be changed.
     """
 
     def trusted(node: ast.AST) -> bool:
