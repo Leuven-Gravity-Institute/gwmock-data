@@ -7,7 +7,9 @@ import copy
 import json
 import re
 import shutil
+import subprocess
 import symtable
+import sys
 import tomllib
 from pathlib import Path
 
@@ -849,7 +851,7 @@ def test_an_added_skip_is_an_item(trees: tuple[Path, Path], old: str, new: str) 
         ("from pytest import mark\n", "@pytest.mark.parametrize", "@mark.skip\n@pytest.mark.parametrize"),
         ("from unittest import skipIf\n", "@pytest.mark.parametrize", '@skipIf(True, "off")\n@pytest.mark.parametrize'),
     ],
-    ids=["importorskip", "skip-alias", "module-alias", "mark", "unittest-skipIf"],
+    ids=["importorskip", "skip-alias", "module-alias", "a-mark", "unittest-skipIf"],
 )
 def test_a_skip_imported_by_name_is_an_item(trees: tuple[Path, Path], imports: str, old: str, new: str) -> None:
     """A skip is found through the name it was imported as."""
@@ -1518,6 +1520,1001 @@ def test_a_skip_in_an_added_test_class_is_not_an_item(trees: tuple[Path, Path]) 
         "    def test_new(self):\n        assert True\n\n\nclass TestSplit:",
     )
     assert _items(trees) == []
+
+
+SKIP_OFF = '        pytest.skip("off")\n'
+MARKED_OFF = '\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n'
+INNER_OFF = 'class TestOuter:\n    class TestInner:\n        def test_off(self):\n            pytest.skip("off")\n'
+
+
+@pytest.mark.parametrize(
+    ("imports", "added", "item"),
+    [
+        ("", '@pytest.fixture(autouse=True)\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        ("", '@pytest.fixture\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        ("from pytest import fixture as fx\n", '@fx\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        ("", 'def wrap(f):\n    return f\n\n\n@wrap\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        ("", '@pytest.hookimpl\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        ("", 'DECORATORS = [print]\n\n\n@DECORATORS[0]\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        (
+            "",
+            "class TestNew:\n    def __init__(self):\n        pass\n\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "",
+            "class TestNew:\n    def __new__(cls):\n        return object.__new__(cls)\n\n"
+            "    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "",
+            "class Base:\n    def __init__(self):\n        pass\n\n\nclass Middle(Base):\n    pass\n\n\n"
+            "class TestNew(Middle):\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "from tests.helpers import Base\n",
+            "class TestNew(Base):\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        ("", "class TestNew(make_base()):\n    def test_off(self):\n" + SKIP_OFF, "TestNew.test_off"),
+        ("", "class TestNew(metaclass=type):\n    def test_off(self):\n" + SKIP_OFF, "TestNew.test_off"),
+        (
+            "import dataclasses\n",
+            "@dataclasses.dataclass\nclass TestNew:\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "",
+            "class TestOuter:\n    def __init__(self):\n        pass\n\n    class TestInner:\n"
+            "        def test_off(self):\n    " + SKIP_OFF,
+            "TestOuter.TestInner.test_off",
+        ),
+        (
+            "",
+            "class TestNew:\n    __init__ = lambda self: None\n\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        ("", "class TestNew:\n    __new__ = dict\n\n    def test_off(self):\n" + SKIP_OFF, "TestNew.test_off"),
+        ("", "class TestNew:\n    __test__ = False\n\n    def test_off(self):\n" + SKIP_OFF, "TestNew.test_off"),
+        (
+            "",
+            "class Base:\n    def __init_subclass__(cls):\n        pass\n\n\n"
+            "class TestNew(Base):\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "import dataclasses\n",
+            "@dataclasses.dataclass\nclass Base:\n    x: int = 0\n\n\n"
+            "class TestNew(Base):\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "",
+            "class Base:\n    pass\n\n\nBase = dict\n\n\nclass TestNew(Base):\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "import unittest\n",
+            "class Fake:\n    class TestCase:\n        def __init__(self):\n            pass\n\n\n"
+            "unittest = Fake\n\n\nclass TestNew(unittest.TestCase):\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "from pytest import mark\n",
+            'mark = pytest.fixture(autouse=True)\n\n\n@mark\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "from pytest import mark\n",
+            'def rebind():\n    global mark\n    mark = None\n\n\nrebind()\n\n\n@mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "from pytest import mark as quiet\n",
+            'def rebind():\n    globals()["quiet"] = None\n\n\nrebind()\n\n\n@quiet.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "from tests.helpers import *\n",
+            '@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "",
+            '@pytest.mark.slow\n@pytest.fixture(autouse=True)\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        ("from .pytest import mark\n", '@mark.slow\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        (
+            "",
+            "class Base:\n    pass\n\n\ndef rebind():\n    global Base\n    Base = dict\n\n\nrebind()\n\n\n"
+            "class TestNew(Base):\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "from tests.helpers import *\n",
+            "class TestNew(object):\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "from pytest import mark\n",
+            'exec("mark = pytest.fixture(autouse=True)")\n\n\n@mark\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import sys\nfrom pytest import mark\n",
+            'setattr(sys.modules[__name__], "mark", pytest.fixture(autouse=True))\n\n\n@mark\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import sys\n",
+            'def rebind():\n    setattr(sys.modules[__name__], "x", 1)\n\n\nrebind()\n\n\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        ("", 'run = exec\nrun("x = 1")\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        ("import builtins\n", 'builtins.exec("x = 1")\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        (
+            "",
+            'class TestNew:\n    exec("__init__ = lambda self: None")\n\n    def test_off(self):\n' + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "",
+            'class TestNew:\n    locals()["__init__"] = lambda self: None\n\n    def test_off(self):\n' + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        (
+            "",
+            'def test_off():\n    pytest.skip("off")\n\n\ntest_off = pytest.fixture(autouse=True)(test_off)\n',
+            "test_off",
+        ),
+        (
+            "",
+            "class TestNew:\n    def test_off(self):\n" + SKIP_OFF + "\n\nTestNew.__init__ = lambda self: None\n",
+            "TestNew.test_off",
+        ),
+        (
+            "from pytest import mark\n",
+            'mark, other = pytest.fixture, 1\n\n\n@mark\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "from pytest import mark\n",
+            'holder = (mark := pytest.fixture)\n\n\n@mark\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        ("", 'needs = needs.mark\n\n\n@needs\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        (
+            "",
+            "class TestNew:\n    def test_off(self):\n"
+            + SKIP_OFF
+            + '\n\nsetattr(TestNew, "__init__", lambda self: None)\n',
+            "TestNew.test_off",
+        ),
+        ("", 'eval("1")\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        (
+            "",
+            'class Holder:\n    x = 1\n\n\ndelattr(Holder, "x")\n\n\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        ("", 'vars()["x"] = 1\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        ("", '__import__("os")\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        (
+            "import importlib\n",
+            'importlib.import_module("os")\n\n\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import sys\nfrom pytest import mark as quiet\n",
+            'module = sys.modules[__name__]\nmodule.quiet = pytest.fixture\n\n\n@quiet.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import sys\nfrom pytest import mark\n",
+            "class Helper:\n    def go(self):\n"
+            + '        setattr(sys.modules[__name__], "mark", pytest.fixture(autouse=True))\n\n\n'
+            + 'Helper().go()\n\n\n@mark\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "",
+            'class Helper:\n    def go(self):\n        exec("x = 1")\n\n\nif False:\n    object().go()\n\n\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import sys\nfrom pytest import mark as quiet\n",
+            'sys._getframe(0).f_globals["quiet"] = pytest.fixture\n\n\n@quiet.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "",
+            "class TestNew:\n    def test_off(self):\n"
+            + SKIP_OFF
+            + '\n\ntype.__setattr__(TestNew, "__init__", lambda self: None)\n',
+            "TestNew.test_off",
+        ),
+        (
+            "",
+            INNER_OFF + "\n        def __init__(self):\n            pass\n",
+            "TestOuter.TestInner.test_off",
+        ),
+        (
+            "",
+            INNER_OFF + "\n    TestInner.__init__ = lambda self: None\n",
+            "TestOuter.TestInner.test_off",
+        ),
+        ("", INNER_OFF + "\n    TestInner = TestInner\n", "TestOuter.TestInner.test_off"),
+        ("import sys\n", 'sys._getframe(0).f_locals\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        ("import sys\n", 'sys._getframe(0).f_builtins\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        (
+            "import helper\n",
+            'if pytest is None:\n    later()\n\n\ndef later():\n    helper.change("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import sys\nfrom pytest import mark\n",
+            "class Helper:\n    def __init__(self):\n"
+            + '        setattr(sys.modules[__name__], "mark", pytest.fixture(autouse=True))\n\n\n'
+            + 'Helper()\n\n\n@mark\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import operator\n",
+            'operator.methodcaller("__setattr__", "mark", pytest.fixture)(pytest)' + MARKED_OFF,
+            "test_off",
+        ),
+        ("", "print(pytest.mark)" + MARKED_OFF, "test_off"),
+        ("", "for module in [pytest]:\n    module.mark = pytest.fixture" + MARKED_OFF, "test_off"),
+        ("", "def module():\n    return pytest\n\n\nmodule().mark = pytest.fixture" + MARKED_OFF, "test_off"),
+        ("", "class Holder:\n    module = pytest\n    module.mark = pytest.fixture" + MARKED_OFF, "test_off"),
+        (
+            "",
+            'def rebind():\n    from pytest import mark as own\n\n    own.slow = pytest.fixture\n\n\nrebind()\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        ("", "module = pytest\nmodule.mark = pytest.fixture" + MARKED_OFF, "test_off"),
+        ("import pkgutil\n", 'module = pkgutil.resolve_name("pytest:mark")' + MARKED_OFF, "test_off"),
+        ("import pkgutil\n", 'module = pkgutil.resolve_name(name="pytest:mark")' + MARKED_OFF, "test_off"),
+        ("", 'getattr(pytest, "mark").slow = pytest.fixture' + MARKED_OFF, "test_off"),
+        (
+            "import _pytest.mark as internals\n",
+            'internals.MARK_GEN.slow = pytest.fixture\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        ("", "def helper():\n    pass\n\n\nhelper.__globals__.update(x=1)" + MARKED_OFF, "test_off"),
+        ("", "class TestNew:\n    def test_off(self):\n" + SKIP_OFF + "\n\nprint(TestNew)\n", "TestNew.test_off"),
+        (
+            "",
+            "class Base:\n    pass\n\n\nprint(Base)\n\n\nclass TestNew(Base):\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        ("", 'def test_off():\n    pytest.skip("off")\n\n\nprint(test_off)\n', "test_off"),
+        ("", INNER_OFF + "\n    print(TestInner)\n", "TestOuter.TestInner.test_off"),
+        ("", INNER_OFF + "\n\nprint(TestOuter.TestInner)\n", "TestOuter.TestInner.test_off"),
+        (
+            "import unittest\n",
+            "print(unittest.TestCase)\n\n\nclass TestNew(unittest.TestCase):\n    def test_off(self):\n" + SKIP_OFF,
+            "TestNew.test_off",
+        ),
+        ("import unittest\n", "print(unittest)" + MARKED_OFF, "test_off"),
+        ("import _pytest\n", "print(_pytest)" + MARKED_OFF, "test_off"),
+        (
+            "import tests.test_grid as own\nfrom pytest import mark as quiet\n",
+            'own.quiet = pytest.fixture\n\n\n@quiet.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "from tests import test_grid\nfrom pytest import mark as quiet\n",
+            'test_grid.quiet = pytest.fixture\n\n\n@quiet.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\nfrom pytest import mark as quiet\n",
+            'setattr(helper.find(), "quiet", pytest.fixture)\n\n\n@quiet.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\nfrom pytest import mark as quiet\n",
+            'helper.find().__setattr__("quiet", pytest.fixture)\n\n\n@quiet.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        ("", INNER_OFF + "\n    TestInner = None\n", "TestOuter.TestInner.test_off"),
+        ("from tests.helpers import change\n", "change(pytest)" + MARKED_OFF, "test_off"),
+        ("import functools\n", 'functools.partial(setattr, pytest, "mark")(pytest.fixture)' + MARKED_OFF, "test_off"),
+        ("import pkgutil\n", 'module = pkgutil.resolve_name(*["pytest:mark"])' + MARKED_OFF, "test_off"),
+        ("import pkgutil\n", 'module = pkgutil.resolve_name(f"pytest:mark")' + MARKED_OFF, "test_off"),
+        ("import pkgutil\n", 'name = "unittest"\nmodule = pkgutil.resolve_name(name)' + MARKED_OFF, "test_off"),
+        ("import pkgutil\n", 'pkgutil.resolve_name("py" + "test").mark = pytest.fixture' + MARKED_OFF, "test_off"),
+        ("import pkgutil\n", 'pkgutil.resolve_name("py" + "test").mark.slow = pytest.fixture' + MARKED_OFF, "test_off"),
+        ("import helper\n", 'helper.put(helper.find("py" + "test"), "mark", pytest.fixture)' + MARKED_OFF, "test_off"),
+        ("import helper\n", 'helper.put(helper.find("py" + "test"), mark=pytest.fixture)' + MARKED_OFF, "test_off"),
+        ("import helper\n", 'helper.put(helper.find("unit" + "test"), "TestCase", object)' + MARKED_OFF, "test_off"),
+        ("", 'getattr(pytest, "ma" + "rk").slow = pytest.fixture' + MARKED_OFF, "test_off"),
+        (
+            "import operator\nimport pkgutil\n",
+            'operator.methodcaller("__setat" + "tr__", "ma" + "rk", pytest.fixture)(pkgutil.resolve_name("py" + "test"))\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import operator\nimport pkgutil\n",
+            'class TestNew:\n    def test_off(self):\n        pytest.skip("off")\n\n\nput = operator.methodcaller("__setat" + "tr__", "Test" + "New", dict)\nput(pkgutil.resolve_name(__name__))\n',
+            "TestNew.test_off",
+        ),
+        (
+            "from tests.helpers import mutate\n",
+            '@mutate\ndef configure():\n    pass\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "from tests.helpers import mutate\n",
+            '@mutate()\ndef configure():\n    pass\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "",
+            'quiet = pytest.mark.slow(pytest.fixture)\n\n\n@quiet\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        ("", '@pytest.mark.slow(pytest.fixture)\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        ("", '@pytest.mark.slow(*[], pytest.fixture)\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        ("", '@pytest.mark.slow(pytest.fixture, **{})\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        (
+            "import helper\n",
+            '[helper][0].len("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        ("import helper\n", '@helper.find().pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        (
+            "import helper\n",
+            'def swap(function):\n    return helper.change\n\n\n@swap\ndef change():\n    pass\n\n\nchange("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'change = max(helper.change, helper.change)\nchange()\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'def go(len):\n    len("mark")\n\n\ngo(helper.change)\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'def go():\n    len = helper.change\n    len("mark")\n\n\ngo()\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "",
+            'def go():\n    from helper import change as len\n\n    len("mark")\n\n\ngo()\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'sorted(["mark"], key=helper.change)\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'sorted(["mark"], **{"key": helper.change})\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'with helper.changed:\n    pass\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "",
+            'names = pytest.__dict__\nnames |= {"mark": pytest.fixture}\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "",
+            'pytest.__dict__["mark"] = pytest.fixture\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        ("", 'del pytest.mark\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        (
+            "import helper\n",
+            'class Changed(helper.Base, name="mark"):\n    pass\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'class mark(metaclass=helper.change):\n    pass\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'class Changing(str):\n    __pos__ = helper.change\n\n\n+Changing("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'class Changing(helper.Base):\n    pass\n\n\nChanging("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'class Base(helper.Base):\n    pass\n\n\nclass Changing(Base):\n    pass\n\n\nChanging("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'helper.get("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'getattr(helper, "ch" + "ange")("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            '__name__ = "__main__"\n\nif __name__ == "__main__":\n    helper.change("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'if __name__ == "__main__":\n    pass\nelse:\n    helper.change("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "",
+            'def later():\n    global TestInner\n\n\nlater()\n\n\nclass TestOuter:\n    class TestInner:\n        def test_off(self):\n            pytest.skip("off")\n',
+            "TestOuter.TestInner.test_off",
+        ),
+        (
+            "import math\n",
+            'math.__class__.__setattr__(pytest, "mark", pytest.fixture)\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "",
+            'class Changing(str):\n    from helper import change as __pos__\n\n\n+Changing("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'def swap(function):\n    return helper.change\n\n\nclass Changing(str):\n    @swap\n    def __pos__(self):\n        pass\n\n\n+Changing("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'class Changing(str):\n    class __pos__(helper.Base):\n        pass\n\n\n+Changing("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'def __getattr__(name):\n    helper.change("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\nfrom unittest import mock\n",
+            '@mock.patch("os.sep", new_callable=helper.change)\ndef patched(sep):\n    pass\n\n\npatched()\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import enum\nimport helper\n",
+            'class Names(enum.Enum):\n    _missing_ = helper.change\n    A = 1\n\n\nNames("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'class Meta(helper.Base):\n    pass\n\n\nclass mark(metaclass=Meta):\n    pass\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "",
+            'Base = [dict][0]\n\n\nclass TestNew(Base):\n    def test_off(self):\n        pytest.skip("off")\n',
+            "TestNew.test_off",
+        ),
+        ("", 'def test_off():\n    pass\n\n\ndef test_off():\n    pytest.skip("off")\n', "test_off"),
+        (
+            "import helper\n",
+            'class Helper:\n    def get(self):\n        helper.change("mark")\n\n\nif pytest is None:\n    object().get\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'def later(value=helper.change("mark")):\n    pass\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'def go(module):\n    module.get("mark")\n\n\ngo(helper)\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            '[helper][0].get("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'getattr(helper, "helper").get("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            '{"a": helper}.get("a").get("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "",
+            '"".__class__.format("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            '(helper.VALUE + 1).format("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'VALUE = {}\nVALUE = helper\nVALUE.get("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'VALUE = {}\n\n\ndef go(VALUE):\n    VALUE.get("mark")\n\n\ngo(helper)\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "",
+            'VALUE = VALUE.parent\nVALUE.format("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'sqrt = helper.change\nsqrt("mark")\nfrom math import sqrt\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'change = helper.change\nchange("mark")\n\n\ndef change():\n    pass\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'def later(value):\n    pass\n\n\ndef go(later):\n    later("mark")\n\n\ngo(helper.change)\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'class Swap:\n    def __new__(cls, function):\n        return helper.change\n\n\n@Swap\ndef change():\n    pass\n\n\nchange("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "",
+            'class Base:\n    pass\n\n\nBase, other = dict, 1\n\n\nclass TestNew(Base):\n    def test_off(self):\n        pytest.skip("off")\n',
+            "TestNew.test_off",
+        ),
+        (
+            "",
+            'class Base:\n    pass\n\n\nholder = (Base := dict)\n\n\nclass TestNew(Base):\n    def test_off(self):\n        pytest.skip("off")\n',
+            "TestNew.test_off",
+        ),
+        (
+            "import helper\n",
+            'def find():\n    return helper\n\n\nfind().get("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'class Base(helper.Base):\n    pass\n\n\nclass Left(Base):\n    pass\n\n\nclass Right(Base):\n    pass\n\n\nclass Join(Left, Right):\n    pass\n\n\nJoin()\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "",
+            'class dict(dict):\n    pass\n\n\ndict()\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'VALUE = helper.VALUE\nBOTH = VALUE + VALUE\nBOTH.strip()\nBOTH.strip()\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+    ],
+    ids=[
+        "autouse-fixture",
+        "fixture",
+        "aliased-fixture",
+        "other-decorator",
+        "hookimpl",
+        "subscript-decorator",
+        "own-init",
+        "own-new",
+        "inherited-init",
+        "imported-base",
+        "computed-base",
+        "metaclass",
+        "class-decorator",
+        "inside-an-uncollected-class",
+        "assigned-init",
+        "assigned-new",
+        "test-false",
+        "init-subclass-in-a-base",
+        "decorated-base",
+        "rebound-base",
+        "rebound-unittest",
+        "rebound-mark",
+        "mark-declared-global",
+        "mark-stored-through-globals",
+        "star-import-of-another-module",
+        "a-mark-and-a-fixture",
+        "relative-import",
+        "base-declared-global",
+        "object-beside-a-star-import-of-another-module",
+        "exec-of-a-mark",
+        "setattr-of-a-mark-on-the-module",
+        "setattr-on-the-module-in-a-called-function",
+        "aliased-exec",
+        "exec-through-builtins",
+        "exec-in-a-class-body",
+        "locals-in-a-class-body",
+        "test-wrapped-after-its-definition",
+        "class-changed-after-its-definition",
+        "mark-rebound-by-a-tuple-target",
+        "mark-rebound-by-a-walrus",
+        "binding-cycle",
+        "setattr-on-a-class",
+        "eval",
+        "delattr",
+        "vars",
+        "dunder-import",
+        "import-module",
+        "module-changed-through-sys-modules",
+        "method-called-on-import",
+        "method-named-on-import",
+        "frame-globals",
+        "type-setattr",
+        "nested-class-with-its-own-init",
+        "nested-class-changed-in-the-outer-body",
+        "nested-class-rebound-in-the-outer-body",
+        "frame-locals",
+        "frame-builtins",
+        "function-named-above-its-definition",
+        "constructor-run-on-import",
+        "pytest-passed-to-a-call",
+        "pytest-mark-passed-to-a-call",
+        "pytest-in-a-container",
+        "pytest-returned-by-a-called-function",
+        "pytest-aliased-in-a-class-body",
+        "pytest-imported-under-a-local-name",
+        "mark-stored-through-an-alias",
+        "pytest-named-in-a-string",
+        "pytest-named-in-a-keyword-string",
+        "getattr-of-the-mark",
+        "pytest-internals-changed",
+        "function-globals",
+        "class-passed-to-a-call",
+        "base-passed-to-a-call",
+        "test-passed-to-a-call",
+        "nested-class-passed-to-a-call",
+        "nested-class-passed-through-the-outer",
+        "unittest-case-passed-to-a-call",
+        "unittest-passed-to-a-call",
+        "pytest-internals-passed-to-a-call",
+        "module-importing-itself",
+        "module-importing-itself-from-its-package",
+        "setattr-on-an-object-a-library-returns",
+        "setattr-slot-of-an-object-a-library-returns",
+        "nested-class-assigned-in-the-outer-body",
+        "pytest-passed-to-an-imported-helper",
+        "setattr-through-partial",
+        "pytest-named-in-a-starred-list",
+        "pytest-named-in-an-f-string",
+        "pytest-named-in-a-variable",
+        "mark-set-on-a-module-found-by-a-computed-name",
+        "mark-read-on-a-module-found-by-a-computed-name",
+        "mark-named-in-a-string",
+        "mark-named-as-a-keyword",
+        "test-case-named-in-a-string",
+        "getattr-of-a-computed-name-of-pytest",
+        "both-names-computed",
+        "class-replaced-through-the-name-of-the-module",
+        "helper-with-an-imported-decorator",
+        "helper-with-a-called-imported-decorator",
+        "fixture-handed-back-by-a-mark",
+        "fixture-handed-back-by-a-mark-in-a-decorator",
+        "fixture-handed-back-by-a-mark-with-a-starred-argument",
+        "fixture-handed-back-by-a-mark-with-an-empty-mapping",
+        "method-named-as-a-built-in",
+        "decorator-of-a-result-named-as-a-mark",
+        "helper-replaced-by-its-decorator",
+        "result-called",
+        "library-function-called-as-an-argument-with-a-harmless-name",
+        "library-function-called-as-a-local-with-a-harmless-name",
+        "library-function-imported-in-a-function-under-a-harmless-name",
+        "library-function-as-a-key",
+        "library-function-as-a-key-in-a-mapping",
+        "with-of-a-library-object",
+        "augmented-assignment",
+        "item-stored",
+        "attribute-deleted",
+        "class-keyword",
+        "library-metaclass",
+        "special-method-of-a-library",
+        "class-on-a-library-base-instantiated",
+        "class-on-a-library-base-through-a-class-instantiated",
+        "module-function-named-as-a-harmless-method",
+        "computed-attribute-called",
+        "dunder-name-bound",
+        "code-run-unless-a-script",
+        "nested-test-declared-global",
+        "special-attribute-of-a-harmless-module",
+        "special-method-imported",
+        "special-method-replaced-by-its-decorator",
+        "special-method-as-a-class",
+        "module-attribute-hook",
+        "patched-function-called",
+        "enum-lookup-by-a-library",
+        "metaclass-on-a-library-class",
+        "base-of-an-unknown-value",
+        "test-defined-twice",
+        "method-with-a-harmless-name",
+        "call-in-a-default",
+        "module-passed-to-a-function-that-calls-a-harmless-method-name",
+        "module-in-a-container-with-a-harmless-method-name",
+        "module-handed-back-with-a-harmless-method-name",
+        "module-got-from-a-mapping-with-a-harmless-method-name",
+        "module-from-a-special-attribute-with-a-harmless-method-name",
+        "module-added-with-a-harmless-method-name",
+        "value-rebound-to-a-module",
+        "value-shadowed-by-an-argument",
+        "value-of-itself",
+        "library-function-later-replaced-by-a-harmless-import",
+        "library-function-later-replaced-by-a-definition",
+        "library-function-called-as-an-argument-with-the-name-of-a-function",
+        "helper-replaced-by-a-class-as-its-decorator",
+        "base-rebound-by-a-tuple-target",
+        "base-rebound-by-a-walrus",
+        "module-returned-by-a-function-with-a-harmless-method-name",
+        "class-instantiated-on-a-library-base-reached-twice",
+        "class-built-on-itself",
+        "value-of-a-module-reached-twice",
+    ],
+)
+def test_a_skip_in_an_added_test_pytest_may_not_collect_is_an_item(
+    trees: tuple[Path, Path], imports: str, added: str, item: str
+) -> None:
+    """A test pytest may not collect can skip existing tests: a test-named fixture, a class with a constructor.
+
+    So can one whose decorator or base is not certainly harmless, although pytest may collect it
+    (another decorator, ``hookimpl``, an imported base): that is reported too.
+    """
+    _edit(trees, "tests/test_grid.py", "import pytest\n", f"import pytest\n{imports}")
+    _edit(trees, "tests/test_grid.py", "class TestSplit:", f"{added}\n\nclass TestSplit:")
+    assert _items(trees) == [f"skip-added: tests/test_grid.py::{item}"]
+
+
+@pytest.mark.parametrize(
+    ("imports", "added"),
+    [
+        ("from pytest import mark\n", '@mark.slow\ndef test_off():\n    pytest.skip("off")\n'),
+        ("", "class TestNew(object):\n    def test_off(self):\n" + SKIP_OFF),
+        ("import unittest\n", "class TestNew(unittest.TestCase):\n    def test_off(self):\n" + SKIP_OFF),
+        ("from unittest import TestCase\n", "class TestNew(TestCase):\n    def test_off(self):\n" + SKIP_OFF),
+        (
+            "",
+            "class Base:\n    pass\n\n\nclass Left(Base):\n    pass\n\n\nclass Right(Base):\n    pass\n\n\n"
+            "class TestNew(Left, Right):\n    def test_off(self):\n" + SKIP_OFF,
+        ),
+        ("", 'needs = pytest.mark.filterwarnings("ignore")\n\n\n@needs\ndef test_off():\n    pytest.skip("off")\n'),
+        ("", 'slow = pytest.mark.slow\nslower = slow\n\n\n@slower\ndef test_off():\n    pytest.skip("off")\n'),
+        (
+            "",
+            "class Outer:\n    class Inner:\n        pass\n\n\nclass TestNew(Outer.Inner):\n    def test_off(self):\n"
+            + SKIP_OFF,
+        ),
+        (
+            "",
+            "@pytest.mark.slow\nclass Base:\n    pass\n\n\nclass TestNew(Base):\n    def test_off(self):\n" + SKIP_OFF,
+        ),
+        ("from pytest import *\n", '@mark.slow\ndef test_off():\n    pytest.skip("off")\n'),
+        (
+            "",
+            "class TestNew:\n    def __init_subclass__(cls, **kwargs):\n        super().__init_subclass__(**kwargs)\n\n"
+            "    def test_off(self):\n" + SKIP_OFF,
+        ),
+        ("", "class TestNew:\n    __test__ = True\n\n    def test_off(self):\n" + SKIP_OFF),
+        ("from pytest import mark\n", 'mark: object\n\n\n@mark.slow\ndef test_off():\n    pytest.skip("off")\n'),
+        (
+            "import sys\n",
+            'def test_off():\n    setattr(sys.modules[__name__], "x", 1)\n    exec("y = 1")\n    pytest.skip("off")\n',
+        ),
+        ("", INNER_OFF),
+        (
+            "from pytest import mark\n",
+            'def rebind():\n    global mark\n    mark = None\n\n\n@mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+        ),
+        (
+            "",
+            "class TestNew:\n    def test_off(self):\n" + SKIP_OFF + "\n\ndef configure():\n    TestNew.marker = 1\n",
+        ),
+        ("", 'def again():\n    again()\n\n\nholder = again\n\n\ndef test_off():\n    pytest.skip("off")\n'),
+        ("", 'getattr(pytest, "approx")\n\n\ndef test_off():\n    pytest.skip("off")\n'),
+        ("", 'def test_off():\n    pytest.skip("off")\n\n\nif __name__ == "__main__":\n    test_off()\n'),
+        ("", 'if hasattr(pytest, "approx"):\n    pass' + MARKED_OFF),
+        ("", "def needs():\n    import pytest\n\n    return pytest.approx(1)\n\n\nneeds()" + MARKED_OFF),
+        ("", "module = pytest" + MARKED_OFF),
+        ("import sys\n", 'getattr(sys, "modules")\n\n\ndef test_off():\n    pytest.skip("off")\n'),
+        ("", '__builtins__["len"]\n\n\ndef test_off():\n    pytest.skip("off")\n'),
+        ("", 'def helper(run=exec):\n    return run\n\n\ndef test_off():\n    pytest.skip("off")\n'),
+        ("", 'def helper(run: exec = None):\n    return run\n\n\ndef test_off():\n    pytest.skip("off")\n'),
+        ("", 'object.__dict__\n\n\ndef test_off():\n    pytest.skip("off")\n'),
+        ("", 'type.__delattr__\n\n\ndef test_off():\n    pytest.skip("off")\n'),
+        ("", 'dict(module=pytest)\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n'),
+        (
+            "",
+            'class Holder:\n    pass\n\n\nHolder.__subclasses__\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+        ),
+        (
+            "",
+            'class Holder:\n    pass\n\n\nHolder.__base__\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+        ),
+        (
+            "",
+            'class Holder:\n    pass\n\n\nHolder.__bases__\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+        ),
+        (
+            "",
+            'class Holder:\n    pass\n\n\nHolder.__mro__\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+        ),
+        (
+            "",
+            'class Holder:\n    pass\n\n\nHolder.mro\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+        ),
+        ("", 'class TestNew:\n    def test_off(self):\n        pytest.skip("off")\n\n\nTestNew()\n'),
+        (
+            "",
+            '@pytest.mark.parametrize("mark", ["a", "pytest"], ids=["mark", "TestCase"])\ndef test_off(mark):\n    pytest.skip("off")\n',
+        ),
+        (
+            "import math\nimport re\nfrom pathlib import Path\n",
+            'ROOT = Path(__file__).resolve()\nNAMES = sorted({"b", "a"}, key=len)\nLAST = max(NAMES, key=lambda name: len(name))\nPATTERN = re.compile("a")\nLIMIT = math.sqrt(4.0)\nERROR = ValueError("no")\nTEXT = ", ".join(NAMES)\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+        ),
+        (
+            "",
+            'class Base(dict):\n    pass\n\n\nclass Holder(Base):\n    pass\n\n\ndef holder():\n    return Holder()\n\n\nHOLDER = holder()\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+        ),
+        (
+            "import dataclasses\nimport functools\nfrom unittest import mock\n",
+            '@dataclasses.dataclass(frozen=True)\nclass Holder:\n    x: int = 0\n\n    @property\n    def y(self):\n        return self.x\n\n    @y.setter\n    def y(self, value):\n        pass\n\n\n@functools.cache\ndef cached():\n    return Holder()\n\n\n@mock.patch("os.sep", "/")\ndef helper():\n    pass\n\n\ndef wrap(function):\n    return function\n\n\n@wrap\ndef wrapped():\n    pass\n\n\nCACHED = cached()\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+        ),
+        (
+            "import abc\n",
+            'class Meta(type):\n    pass\n\n\nclass Holder(metaclass=Meta):\n    pass\n\n\nclass Other(metaclass=abc.ABCMeta):\n    __slots__ = ()\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+        ),
+        (
+            "",
+            'if __name__ == "__main__":\n    raise SystemExit(pytest.main([__file__]))\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+        ),
+        ("", '@pytest.mark.skipif(len([]) > 1, reason="no")\ndef test_off():\n    pytest.skip("off")\n'),
+        (
+            "from pathlib import Path\n",
+            'ROOT = (Path(__file__).parents[0] / "data").resolve()\nNAMES = {"a": 1}\nPAIRS = list(NAMES.items())\nTEXT = f"{ROOT.name}".upper()\nLINES = [str(path) for path in PAIRS]\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+        ),
+        (
+            "",
+            'APPROX = getattr(pytest, "approx", None)\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+        ),
+        (
+            "from pathlib import Path\n",
+            'NAME = Path("a").resolve().as_posix()\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+        ),
+        (
+            "",
+            'class Base:\n    pass\n\n\nclass Left(Base):\n    pass\n\n\nclass Right(Base):\n    pass\n\n\nclass Join(Left, Right):\n    pass\n\n\nJoin()\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+        ),
+        (
+            "",
+            'NAME = "a"\nBOTH = NAME + NAME\nPAIR = [BOTH.upper(), BOTH.lower()]\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+        ),
+        (
+            "",
+            'slow = pytest.mark.slow\nslow = pytest.mark.slow\nlater = slow\nlater = slow\n\n\n@later\ndef test_off():\n    pytest.skip("off")\n',
+        ),
+    ],
+    ids=[
+        "a-mark",
+        "object-base",
+        "unittest-base",
+        "imported-unittest-base",
+        "plain-bases",
+        "assigned-mark",
+        "alias-of-an-assigned-mark",
+        "nested-plain-base",
+        "marked-base",
+        "star-import-of-pytest",
+        "own-init-subclass",
+        "a-true-test-attribute",
+        "annotation-only",
+        "run-time-calls-inside-a-test",
+        "nested-plain-class",
+        "global-in-an-uncalled-function",
+        "attribute-stored-in-an-uncalled-function",
+        "recursive-function-named-on-import",
+        "getattr-of-a-harmless-name",
+        "test-called-by-name",
+        "hasattr-of-pytest",
+        "local-import-of-pytest",
+        "pytest-assigned-to-another-name",
+        "getattr-of-sys-modules",
+        "builtins-dictionary",
+        "exec-as-a-default",
+        "exec-as-an-annotation",
+        "a-dict-read-on-import",
+        "delattr-slot",
+        "pytest-passed-by-keyword",
+        "class-subclasses",
+        "class-base",
+        "class-bases",
+        "class-mro",
+        "class-mro-method",
+        "class-instantiated",
+        "mark-as-an-argument-name-and-an-id",
+        "harmless-calls",
+        "called-functions-and-classes-of-the-module",
+        "harmless-decorators",
+        "harmless-metaclass",
+        "code-run-only-as-a-script",
+        "mark-with-a-computed-condition",
+        "methods-of-values-built-here",
+        "getattr-on-import",
+        "method-of-what-a-method-builds",
+        "class-instantiated-on-a-base-reached-twice",
+        "value-used-twice",
+        "mark-bound-again-to-itself",
+    ],
+)
+def test_a_skip_in_an_added_collected_test_is_not_an_item(trees: tuple[Path, Path], imports: str, added: str) -> None:
+    """A test pytest collects, marked or built on plain bases, may skip itself."""
+    _edit(trees, "tests/test_grid.py", "import pytest\n", f"import pytest\n{imports}")
+    _edit(trees, "tests/test_grid.py", "class TestSplit:", f"{added}\n\nclass TestSplit:")
+    assert _items(trees) == []
+
+
+@pytest.mark.parametrize(
+    ("first", "step", "use", "items"),
+    [
+        (
+            "a0 = pytest.mark.slow\n",
+            "a{n} = a{before}\na{n} = a{before}\n",
+            '\n\n@a{n}\ndef test_off():\n    pytest.skip("off")\n',
+            ["item: skip-added: tests/test_grid.py::test_off"],
+        ),
+        (
+            "class J0:\n    pass\n",
+            "class L{n}(J{before}):\n    pass\nclass R{n}(J{before}):\n    pass\nclass J{n}(L{n}, R{n}):\n    pass\n",
+            'J{n}()\ndef test_off():\n    pytest.skip("off")\n',
+            [],
+        ),
+        (
+            'v0 = "a"\n',
+            "v{n} = v{before} + v{before}\n",
+            'v{n}.strip()\ndef test_off():\n    pytest.skip("off")\n',
+            [],
+        ),
+    ],
+    ids=["aliases-bound-twice", "bases-reached-twice", "values-used-twice"],
+)
+def test_names_that_lead_to_each_other_along_many_paths_are_judged_quickly(
+    trees: tuple[Path, Path], first: str, step: str, use: str, items: list[str]
+) -> None:
+    """Forty steps that each double the paths (2**40 of them) take no longer to judge than the names do.
+
+    A name with too many meanings is in doubt, so its test is an item.
+    """
+    steps = "".join(step.format(n=n, before=n - 1) for n in range(1, 41))
+    _edit(trees, "tests/test_grid.py", "class TestSplit:", f"{first}{steps}{use.format(n=40)}\n\nclass TestSplit:")
+    command = [sys.executable, spec_check.__file__, "--base", str(trees[0]), "--head", str(trees[1])]
+    result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=10)  # noqa: S603
+    assert [line for line in result.stdout.splitlines() if line.startswith("item:")] == items
 
 
 def test_a_module_level_skip_is_an_item(trees: tuple[Path, Path]) -> None:
