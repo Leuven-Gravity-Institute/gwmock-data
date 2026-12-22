@@ -16,7 +16,7 @@ leaf node.
 from __future__ import annotations
 
 import struct
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, TypeIs
 
 import numpy as np
 
@@ -83,13 +83,23 @@ def datatype_message(dtype: np.dtype) -> bytes:
     raise TypeError(f"Cannot write HDF5 data of dtype {dtype}.")
 
 
+def _fields(dtype: np.dtype) -> dict[str, tuple[Any, ...]]:
+    """The dtype, offset and any title of each member of a compound ``dtype``, by name; empty for a plain one."""
+    return {name: field for name, field in (dtype.fields or {}).items() if name in (dtype.names or ())}
+
+
+def _is_group(member: Group | Dataset) -> TypeIs[Group]:
+    """Whether ``member`` is a group. ``Group`` cannot be imported here: its module imports this one."""
+    return hasattr(member, "members")
+
+
 def _compound_message(dtype: np.dtype) -> bytes:
     """Encode a compound datatype, version 1 (specification IV.A.2.d, class 6)."""
-    names = dtype.names or ()
-    header = struct.pack("<BHBI", 0x10 | 6, len(names), 0, dtype.itemsize)
+    fields = _fields(dtype)
+    header = struct.pack("<BHBI", 0x10 | 6, len(fields), 0, dtype.itemsize)
     members = b""
-    for name in names:
-        member_dtype, offset = dtype.fields[name][:2]
+    for name in dtype.names or ():
+        member_dtype, offset = fields[name][:2]
         if member_dtype.fields is not None or member_dtype.shape:
             raise TypeError(f"Compound member {name!r} must be a scalar of a plain dtype.")
         members += _pad8(name.encode("utf-8") + b"\0")
@@ -170,11 +180,12 @@ def _little_endian_dtype(dtype: np.dtype) -> np.dtype:
     """
     if dtype.fields is None:
         return dtype.newbyteorder("<")
+    fields, names = _fields(dtype), list(dtype.names or ())
     return np.dtype(
         {
-            "names": list(dtype.names or ()),
-            "formats": [_little_endian_dtype(dtype.fields[name][0]) for name in dtype.names or ()],
-            "offsets": [dtype.fields[name][1] for name in dtype.names or ()],
+            "names": names,
+            "formats": [_little_endian_dtype(fields[name][0]) for name in names],
+            "offsets": [fields[name][1] for name in names],
             "itemsize": dtype.itemsize,
         }
     )
@@ -254,7 +265,7 @@ class _File:
         children = []
         for name in names:
             member = group.members[name]
-            if hasattr(member, "members"):
+            if _is_group(member):
                 header, btree, heap = self.group(member)
                 children.append((name, header, (btree, heap)))
             else:
@@ -305,7 +316,7 @@ def _string_attributes(group: Group) -> set[str]:
     """Every distinct ``str`` attribute value in the tree, on groups and datasets alike."""
     found = {value for value in group.attrs.values() if isinstance(value, str)}
     for member in group.members.values():
-        if hasattr(member, "members"):
+        if _is_group(member):
             found |= _string_attributes(member)
         else:
             found |= {value for value in member.attrs.values() if isinstance(value, str)}
@@ -315,7 +326,7 @@ def _string_attributes(group: Group) -> set[str]:
 def _largest_group(group: Group) -> int:
     """The most members any group in the tree has."""
     sizes = [len(group.members)]
-    sizes += [_largest_group(member) for member in group.members.values() if hasattr(member, "members")]
+    sizes += [_largest_group(member) for member in group.members.values() if _is_group(member)]
     return max(sizes)
 
 

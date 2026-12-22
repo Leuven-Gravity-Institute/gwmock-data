@@ -49,7 +49,7 @@ ON_GRID_EPOCH_METADATA_KEY = "gwmock_data.on_grid_epoch"
 def _in_unit(value: float | Quantity, unit: str) -> float:
     """Return *value* as a float in *unit*; a plain number is taken to be in that unit already."""
     if isinstance(value, Quantity):
-        return float(value.to_value(unit))
+        return float(value.to(unit).value)
     if isinstance(value, Number):
         return float(value)
     raise TypeError(f"Expected a number or an astropy Quantity in {unit}; got {type(value).__name__}.")
@@ -65,7 +65,7 @@ class MultichannelTimeSeries:
     Timing is reported as astropy quantities (seconds, hertz), as before.
     """
 
-    __hash__ = None
+    __hash__ = cast(Any, None)  # not hashable: equality compares samples, which can change
 
     def __init__(self, data: np.ndarray, start_time: float | Quantity, sampling_frequency: float | Quantity):
         """Initialize the MultichannelTimeSeries.
@@ -206,8 +206,7 @@ class MultichannelTimeSeries:
         Returns:
             End time of the time series.
         """
-        end_time: Quantity = self.start_time + self.duration
-        return end_time
+        return Quantity(self.start_time + self.duration)
 
     @property
     def sampling_frequency(self) -> Quantity:
@@ -423,7 +422,7 @@ class MultichannelTimeSeries:
             # Placed on this segment's grid, whole or resampled, so the next segment continuing that grid
             # places the rest the same way however the tail's start rounds.
             tail.metadata[ON_GRID_METADATA_KEY] = True
-            tail.metadata[ON_GRID_EPOCH_METADATA_KEY] = float(self.start_time.to_value("s"))
+            tail.metadata[ON_GRID_EPOCH_METADATA_KEY] = float(self.start_time.to("s").value)
             for index in range(min(tail.num_of_channels, supplied.num_of_channels)):
                 source = supplied[index]
                 tail._data[index] = dataclasses.replace(tail[index], name=source.name, unit=source.unit)
@@ -511,7 +510,7 @@ class MultichannelTimeSeries:
         """
         unit = self.start_time.unit
         other_start_time = other.start_time.to(unit)
-        offset = ((other_start_time - self.start_time) * self.sampling_frequency).value
+        offset = Quantity((other_start_time - self.start_time) * self.sampling_frequency).value
         tolerance = alignment_tolerance(
             self.start_time.value,
             self.sampling_frequency.value,
@@ -533,8 +532,8 @@ class MultichannelTimeSeries:
         epoch = other.metadata.get(ON_GRID_EPOCH_METADATA_KEY)
         if epoch is None:
             return True
-        start = float(self.start_time.to_value("s"))
-        rate = float(self.sampling_frequency.to_value("Hz"))
+        start = float(self.start_time.to("s").value)
+        rate = float(self.sampling_frequency.to("Hz").value)
         return is_aligned((start - float(epoch)) * rate, alignment_tolerance(float(epoch), rate, gps_times=(start,)))
 
     def contributes_samples(self, other: MultichannelTimeSeries) -> bool:
