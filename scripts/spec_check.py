@@ -693,7 +693,7 @@ def _top_level_names(tree: ast.Module) -> _TopNames:
         bind(declared, None)
     unknown_star = bool(names.pop("*", None))
     decorators = {id(decorator) for node in run for decorator in getattr(node, "decorator_list", [])}
-    scope = _ImportScope(tree, names, _inner_names(run, top, names), decorators, values)
+    scope = _ImportScope(tree, names, _inner_names(run, top, names), decorators, values, {})
     unknown = unknown_star or not all(_harmless(node, scope) for node in run)
     return names, unknown
 
@@ -903,6 +903,9 @@ class _ImportScope(NamedTuple):
     decorators: set[int]
     #: Per name the top level assigns, a value it assigns to it.
     values: dict[str, ast.expr]
+    #: Per class used as a base and per assigned name, whether it was found harmless or a plain value.
+    #: Each is judged once: names can lead to one another along exponentially many paths.
+    judged: dict[str, bool]
 
     def called(self, node: ast.AST) -> list[str] | None:
         """The one thing a dotted *node* certainly stands for where it is called or decorates, or None."""
@@ -1047,23 +1050,25 @@ def _harmless_call(node: ast.Call, scope: _ImportScope) -> bool:
     return _is_marking(node, meaning) or _harmless_name(meaning)
 
 
-def _plain_value(node: ast.AST, scope: _ImportScope, seen: frozenset[str] = frozenset()) -> bool:
-    """Whether *node* is certainly a value built here, such as a string, a path or an array, whose methods are its type's.
+def _plain_value(node: ast.AST, scope: _ImportScope) -> bool:
+    """Whether *node* is certainly a value built here (a string, a path, an array), whose methods are its type's.
 
     That is a constant or a display, what a call to one of _HARMLESS or _HARMLESS_METHODS builds,
     an operation on or an attribute of these (``Path(__file__).parents[1] / "data"``), or a name the
     top level binds once, to one. What is taken out of a container may be anything (_HANDING_BACK).
     """
     if isinstance(node, ast.Name):
-        value = scope.values.get(node.id)
-        kept = value is not None and node.id not in scope.inner | seen and len(scope.names[node.id]) == 1
-        return kept and _plain_value(value, scope, seen | {node.id})
+        kept = node.id in scope.values and node.id not in scope.inner and len(scope.names[node.id]) == 1
+        if kept and node.id not in scope.judged:
+            scope.judged[node.id] = False  # while it is judged, so a value of itself is in doubt
+            scope.judged[node.id] = _plain_value(scope.values[node.id], scope)
+        return kept and scope.judged[node.id]
     if isinstance(node, ast.BinOp):
-        return _plain_value(node.left, scope, seen) and _plain_value(node.right, scope, seen)
+        return _plain_value(node.left, scope) and _plain_value(node.right, scope)
     if isinstance(node, ast.Subscript):
-        return isinstance(node.value, ast.Attribute) and _plain_value(node.value, scope, seen)
+        return isinstance(node.value, ast.Attribute) and _plain_value(node.value, scope)
     if isinstance(node, ast.Attribute):
-        return not node.attr.startswith("_") and _plain_value(node.value, scope, seen)
+        return not node.attr.startswith("_") and _plain_value(node.value, scope)
     if isinstance(node, ast.Call):
         meaning = scope.called(node.func)
         built = _harmless_name(meaning) or (isinstance(node.func, ast.Attribute) and _harmless_call(node, scope))
@@ -1094,7 +1099,7 @@ def _harmless_name(meaning: list[str] | None) -> bool:
     )
 
 
-def _harmless_definition(node: ast.AST | None, scope: _ImportScope, seen: frozenset[str] = frozenset()) -> bool:
+def _harmless_definition(node: ast.AST | None, scope: _ImportScope) -> bool:
     """Whether calling *node*, a function or class of the module, runs only code judged by itself.
 
     A class also runs the constructors of its bases, which must each be harmless in the same way.
@@ -1105,7 +1110,10 @@ def _harmless_definition(node: ast.AST | None, scope: _ImportScope, seen: frozen
         meaning = scope.called(base)
         if meaning and meaning[0] == "<class>":
             name = ".".join(meaning[1:])  # one nested in another class is not looked up, and so in doubt
-            if name in seen or not _harmless_definition(scope.definition(name), scope, seen | {node.name}):
+            if name not in scope.judged:
+                scope.judged[name] = False  # while it is judged, so one built on itself is in doubt
+                scope.judged[name] = _harmless_definition(scope.definition(name), scope)
+            if not scope.judged[name]:
                 return False
         elif not _harmless_name(meaning) and ".".join(meaning or []) not in _HARMLESS_BASES:
             return False
@@ -1120,35 +1128,43 @@ def _plain_dotted(node: ast.AST) -> list[str]:
     return _dotted(node) if isinstance(root, ast.Name) else []
 
 
+#: How many meanings of one name are followed: aliases bound twice at each step double them.
+_MOST_MEANINGS = 64
+
+
 def _top_level_meanings(
-    parts: list[str], names: dict[str, list[_TopBinding]], seen: frozenset[str] = frozenset(), *, results: bool = True
+    parts: list[str], names: dict[str, list[_TopBinding]], *, results: bool = True
 ) -> list[list[str] | None]:
-    """Everything the dotted name *parts*, read at the top of the module, may stand for.
+    """Each dotted name that *parts*, read at the top level of the module, may stand for.
 
     A name the module binds (*names*, from _top_level_names) stands for each thing it is bound to
     (an alias followed in turn, a class as ``["<class>", name, ...]``), one it does not bind for
-    itself as written, and None stands for something not known: a name not dotted, or one bound
-    otherwise. A name bound to the result of a call stands for what was called, or, without
-    *results*, for something not known. A module where any name may be bound otherwise is
-    not judged by this: nothing in it is taken as certainly collected (see _collected).
+    itself as written, and None stands for something not known: a name not dotted, one bound
+    otherwise, an alias of itself, or one with more than _MOST_MEANINGS. A name bound to the result
+    of a call stands for what was called, or, without *results*, for something not known. A module
+    where any name may be bound otherwise is not judged by this: nothing in it is taken as certainly
+    collected (see _collected).
     """
-    if not parts:
-        return [None]
-    first, rest = parts[0], parts[1:]
-    if first not in names:
-        return [parts]
-    if first in seen:
-        return [None]
     meanings: list[list[str] | None] = []
-    for binding in names[first]:
-        if binding is None or (binding[0] == "result" and not results):
+    pending = [(parts, frozenset[str]())]  # a dotted name, and the aliases followed to it
+    while pending:
+        if len(meanings) + len(pending) > _MOST_MEANINGS:
+            return [None]
+        followed, seen = pending.pop()
+        if not followed or followed[0] in seen:
             meanings.append(None)
-        elif binding[0] in ("alias", "result"):
-            meanings += _top_level_meanings([*binding[1], *rest], names, seen | {first}, results=results)
-        elif binding[0] == "class":
-            meanings.append(["<class>", *binding[1], *rest])
-        else:
-            meanings.append([*binding[1], *rest])
+            continue
+        first, rest = followed[0], followed[1:]
+        if first not in names:
+            meanings.append(followed)
+            continue
+        for binding in names[first]:
+            if binding is None or (binding[0] == "result" and not results):
+                pending.append(([], seen))
+            elif binding[0] in ("alias", "result"):
+                pending.append(([*binding[1], *rest], seen | {first}))
+            else:
+                meanings.append([*(["<class>"] if binding[0] == "class" else []), *binding[1], *rest])
     return meanings
 
 

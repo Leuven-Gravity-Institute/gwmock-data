@@ -7,7 +7,9 @@ import copy
 import json
 import re
 import shutil
+import subprocess
 import symtable
+import sys
 import tomllib
 from pathlib import Path
 
@@ -2101,6 +2103,21 @@ INNER_OFF = 'class TestOuter:\n    class TestInner:\n        def test_off(self):
             'def find():\n    return helper\n\n\nfind().get("mark")\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
             "test_off",
         ),
+        (
+            "import helper\n",
+            'class Base(helper.Base):\n    pass\n\n\nclass Left(Base):\n    pass\n\n\nclass Right(Base):\n    pass\n\n\nclass Join(Left, Right):\n    pass\n\n\nJoin()\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "",
+            'class dict(dict):\n    pass\n\n\ndict()\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
+        (
+            "import helper\n",
+            'VALUE = helper.VALUE\nBOTH = VALUE + VALUE\nBOTH.strip()\nBOTH.strip()\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+            "test_off",
+        ),
     ],
     ids=[
         "autouse-fixture",
@@ -2257,6 +2274,9 @@ INNER_OFF = 'class TestOuter:\n    class TestInner:\n        def test_off(self):
         "base-rebound-by-a-tuple-target",
         "base-rebound-by-a-walrus",
         "module-returned-by-a-function-with-a-harmless-method-name",
+        "class-instantiated-on-a-library-base-reached-twice",
+        "class-built-on-itself",
+        "value-of-a-module-reached-twice",
     ],
 )
 def test_a_skip_in_an_added_test_pytest_may_not_collect_is_an_item(
@@ -2387,6 +2407,18 @@ def test_a_skip_in_an_added_test_pytest_may_not_collect_is_an_item(
             "from pathlib import Path\n",
             'NAME = Path("a").resolve().as_posix()\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
         ),
+        (
+            "",
+            'class Base:\n    pass\n\n\nclass Left(Base):\n    pass\n\n\nclass Right(Base):\n    pass\n\n\nclass Join(Left, Right):\n    pass\n\n\nJoin()\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+        ),
+        (
+            "",
+            'NAME = "a"\nBOTH = NAME + NAME\nPAIR = [BOTH.upper(), BOTH.lower()]\n\n\n@pytest.mark.slow\ndef test_off():\n    pytest.skip("off")\n',
+        ),
+        (
+            "",
+            'slow = pytest.mark.slow\nslow = pytest.mark.slow\nlater = slow\nlater = slow\n\n\n@later\ndef test_off():\n    pytest.skip("off")\n',
+        ),
     ],
     ids=[
         "a-mark",
@@ -2435,6 +2467,9 @@ def test_a_skip_in_an_added_test_pytest_may_not_collect_is_an_item(
         "methods-of-values-built-here",
         "getattr-on-import",
         "method-of-what-a-method-builds",
+        "class-instantiated-on-a-base-reached-twice",
+        "value-used-twice",
+        "mark-bound-again-to-itself",
     ],
 )
 def test_a_skip_in_an_added_collected_test_is_not_an_item(trees: tuple[Path, Path], imports: str, added: str) -> None:
@@ -2442,6 +2477,44 @@ def test_a_skip_in_an_added_collected_test_is_not_an_item(trees: tuple[Path, Pat
     _edit(trees, "tests/test_grid.py", "import pytest\n", f"import pytest\n{imports}")
     _edit(trees, "tests/test_grid.py", "class TestSplit:", f"{added}\n\nclass TestSplit:")
     assert _items(trees) == []
+
+
+@pytest.mark.parametrize(
+    ("first", "step", "use", "items"),
+    [
+        (
+            "a0 = pytest.mark.slow\n",
+            "a{n} = a{before}\na{n} = a{before}\n",
+            '\n\n@a{n}\ndef test_off():\n    pytest.skip("off")\n',
+            ["item: skip-added: tests/test_grid.py::test_off"],
+        ),
+        (
+            "class J0:\n    pass\n",
+            "class L{n}(J{before}):\n    pass\nclass R{n}(J{before}):\n    pass\nclass J{n}(L{n}, R{n}):\n    pass\n",
+            'J{n}()\ndef test_off():\n    pytest.skip("off")\n',
+            [],
+        ),
+        (
+            'v0 = "a"\n',
+            "v{n} = v{before} + v{before}\n",
+            'v{n}.strip()\ndef test_off():\n    pytest.skip("off")\n',
+            [],
+        ),
+    ],
+    ids=["aliases-bound-twice", "bases-reached-twice", "values-used-twice"],
+)
+def test_names_that_lead_to_each_other_along_many_paths_are_judged_quickly(
+    trees: tuple[Path, Path], first: str, step: str, use: str, items: list[str]
+) -> None:
+    """Forty steps that each double the paths (2**40 of them) take no longer to judge than the names do.
+
+    A name with too many meanings is in doubt, so its test is an item.
+    """
+    steps = "".join(step.format(n=n, before=n - 1) for n in range(1, 41))
+    _edit(trees, "tests/test_grid.py", "class TestSplit:", f"{first}{steps}{use.format(n=40)}\n\nclass TestSplit:")
+    command = [sys.executable, spec_check.__file__, "--base", str(trees[0]), "--head", str(trees[1])]
+    result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=10)  # noqa: S603
+    assert [line for line in result.stdout.splitlines() if line.startswith("item:")] == items
 
 
 def test_a_module_level_skip_is_an_item(trees: tuple[Path, Path]) -> None:
