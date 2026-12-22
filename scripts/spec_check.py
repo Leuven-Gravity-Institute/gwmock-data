@@ -100,20 +100,24 @@ Items, by kind:
     a ``__setattr__`` or a class's bases or subclasses, or ``getattr`` of one of these by its
     written name; or it lets go of ``pytest``, ``unittest``, ``pytest.mark`` or a unittest
     ``TestCase``: passes it to a call, returns it, puts it in a container, sets an attribute of it
-    or names it in a string passed to a call, whatever is then done with it
-    (``operator.methodcaller("__setattr__", "mark", f)(pytest)``); or it imports the module itself.
-    A test or class that code reads
-    as a value, other than to call a function or as a base, may be changed the same way and is not
-    taken as collected either. A base must be
+    or names it in a string (``"pytest"``, ``"mark"``), whatever is then done with it
+    (``operator.methodcaller("__setattr__", "mark", f)(pytest)``); or it reads or sets ``mark`` on
+    anything else, or imports the module itself. A test or class that code reads as a value, other
+    than to call a function or as a base, may be changed the same way and is not taken as collected
+    either. A base must be
     ``object``, a unittest ``TestCase`` or a class of the module that passes the same test. So a
     test on an imported mixin, with a non-mark decorator (``hypothesis.given``,
     ``unittest.mock.patch``) or a mark imported from another module, a test defined twice or bound
     again by a loop, or a unittest ``TestCase`` with its own ``__init__``, is taken for a helper,
     although pytest collects it, and so is every test of a module that names a class on import one
-    of whose methods, called or not, reads ``globals`` or the like. Not seen: an attribute ``getattr`` reaches by a computed name, an
-    object a library finds by itself (``gc.get_objects()``), and what other modules, plugins or
-    ``conftest.py`` files do to a test module's names, also when it calls or is decorated by them.
-    Such code can turn a new test into a fixture that skips every test of the module, unreported.
+    of whose methods, called or not, reads ``globals`` or the like. Not seen: an attribute
+    ``getattr`` reaches by a computed name, an object found and changed by names that are both
+    computed (``find("py" + "test")``, then ``put(module, "ma" + "rk", f)``) or found by a library
+    itself (``gc.get_objects()``), and what other modules, plugins or ``conftest.py`` files do to a
+    test module's names, also when it calls or is decorated by them. Such code can turn a new test
+    into a fixture that skips every test of the module, unreported: ``@mutate def configure()``
+    does, where an existing helper ``mutate`` imports the module and gives it an autouse fixture. A
+    skip in a helper the pull request adds or changes is itself an item.
 ``hook-changed: <file>::<function>``
     A pytest hook under the test directories (a function or method named ``pytest_*``, or marked
     with ``hookimpl``) was added, removed or changed, compared by syntax tree: a hook can deselect,
@@ -822,34 +826,41 @@ def _hands_over(run: list[ast.AST], names: dict[str, list[_TopBinding]], followe
     where one is read, not what is called: anywhere but as what an attribute is read from
     (``pytest.mark.slow``), a decorator, a base, a value the module assigns to a name (followed as
     an alias; *followed*, from _top_level_names) or the object of a ``getattr`` or ``hasattr`` of a
-    written name that is not itself trusted. Setting an attribute of one, importing one inside a
-    function or class under a name not followed, and naming one in a string passed to a call
-    (``pkgutil.resolve_name("pytest")``) let go of it too.
+    written name. Setting an attribute of one, and importing one inside a function or class under a
+    name not followed, let go of it too.
+
+    A library can also find one by its name. So a string that names one lets go of it wherever it is
+    written, or as a keyword (see _names_trusted), and so does an attribute ``mark`` of anything not known to be
+    pytest, by which a module found under a computed name would be changed.
     """
 
-    def trusted(node: ast.AST, *rest: str) -> bool:
-        return any(_trusted(meaning and [*meaning, *rest]) for meaning in _top_level_meanings(_dotted(node), names))
+    def trusted(node: ast.AST) -> bool:
+        return any(_trusted(meaning) for meaning in _top_level_meanings(_dotted(node), names))
 
     kept = set(followed)
     for node in run:
         kept |= {id(part) for part in _definition_parts(node)}
         if isinstance(node, ast.Attribute):
             kept.add(id(node.value))
-        elif isinstance(node, ast.Call) and _dotted(node.func) in (["getattr"], ["hasattr"]) and len(node.args) > 1:
-            name = node.args[1]
-            if isinstance(name, ast.Constant) and not trusted(node.args[0], str(name.value)):
-                kept.add(id(node.args[0]))
+        elif (
+            isinstance(node, ast.Call)
+            and _dotted(node.func) in (["getattr"], ["hasattr"])
+            and len(node.args) > 1
+            and isinstance(node.args[1], ast.Constant)
+        ):
+            kept.add(id(node.args[0]))
 
     def lets_go(node: ast.AST) -> bool:
         if isinstance(node, ast.Import | ast.ImportFrom):
             return id(node) not in followed and any(
                 binding and _trusted(binding[1]) and binding[1] != [name] for name, binding in _top_import(node)
             )
-        if isinstance(node, ast.Call):
-            passed = [*node.args, *(keyword.value for keyword in node.keywords)]
-            return any(isinstance(value, ast.Constant) and _names_root(value.value) for value in passed)
+        if isinstance(node, ast.Constant | ast.keyword):
+            return _names_trusted(node.value if isinstance(node, ast.Constant) else node.arg)
         if not isinstance(node, ast.Name | ast.Attribute):
             return False
+        if isinstance(node, ast.Attribute) and node.attr == "mark" and not trusted(node):
+            return True
         if isinstance(node.ctx, ast.Load):
             return id(node) not in kept and trusted(node)
         return isinstance(node, ast.Attribute) and trusted(node.value)
@@ -857,9 +868,10 @@ def _hands_over(run: list[ast.AST], names: dict[str, list[_TopBinding]], followe
     return any(lets_go(node) for node in run)
 
 
-def _names_root(value: object) -> bool:
-    """Whether *value* is a string naming pytest, unittest or something in them (``"pytest.mark"``)."""
-    return isinstance(value, str) and re.fullmatch(r"(_?pytest|unittest)([.:][\w.]+)?", value) is not None
+def _names_trusted(value: object) -> bool:
+    """Whether *value* is a string naming an object _trusted names, or a part of one (``"pytest.mark"``, ``"mark"``)."""
+    pattern = r"(_?pytest|unittest)([.:][\w.]+)?|mark|TestCase"
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
 
 
 def _dynamic(node: ast.AST, names: dict[str, list[_TopBinding]]) -> bool:

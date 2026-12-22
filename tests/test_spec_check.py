@@ -849,7 +849,7 @@ def test_an_added_skip_is_an_item(trees: tuple[Path, Path], old: str, new: str) 
         ("from pytest import mark\n", "@pytest.mark.parametrize", "@mark.skip\n@pytest.mark.parametrize"),
         ("from unittest import skipIf\n", "@pytest.mark.parametrize", '@skipIf(True, "off")\n@pytest.mark.parametrize'),
     ],
-    ids=["importorskip", "skip-alias", "module-alias", "mark", "unittest-skipIf"],
+    ids=["importorskip", "skip-alias", "module-alias", "a-mark", "unittest-skipIf"],
 )
 def test_a_skip_imported_by_name_is_an_item(trees: tuple[Path, Path], imports: str, old: str, new: str) -> None:
     """A skip is found through the name it was imported as."""
@@ -1818,6 +1818,15 @@ INNER_OFF = 'class TestOuter:\n    class TestInner:\n        def test_off(self):
         ("", INNER_OFF + "\n    TestInner = None\n", "TestOuter.TestInner.test_off"),
         ("from tests.helpers import change\n", "change(pytest)" + MARKED_OFF, "test_off"),
         ("import functools\n", 'functools.partial(setattr, pytest, "mark")(pytest.fixture)' + MARKED_OFF, "test_off"),
+        ("import pkgutil\n", 'module = pkgutil.resolve_name(*["pytest:mark"])' + MARKED_OFF, "test_off"),
+        ("import pkgutil\n", 'module = pkgutil.resolve_name(f"pytest:mark")' + MARKED_OFF, "test_off"),
+        ("import pkgutil\n", 'name = "unittest"\nmodule = pkgutil.resolve_name(name)' + MARKED_OFF, "test_off"),
+        ("import pkgutil\n", 'pkgutil.resolve_name("py" + "test").mark = pytest.fixture' + MARKED_OFF, "test_off"),
+        ("import pkgutil\n", 'pkgutil.resolve_name("py" + "test").mark.slow = pytest.fixture' + MARKED_OFF, "test_off"),
+        ("import helper\n", 'helper.put(helper.find("py" + "test"), "mark", pytest.fixture)' + MARKED_OFF, "test_off"),
+        ("import helper\n", 'helper.put(helper.find("py" + "test"), mark=pytest.fixture)' + MARKED_OFF, "test_off"),
+        ("import helper\n", 'helper.put(helper.find("unit" + "test"), "TestCase", object)' + MARKED_OFF, "test_off"),
+        ("", 'getattr(pytest, "ma" + "rk").slow = pytest.fixture' + MARKED_OFF, "test_off"),
     ],
     ids=[
         "autouse-fixture",
@@ -1919,6 +1928,15 @@ INNER_OFF = 'class TestOuter:\n    class TestInner:\n        def test_off(self):
         "nested-class-assigned-in-the-outer-body",
         "pytest-passed-to-an-imported-helper",
         "setattr-through-partial",
+        "pytest-named-in-a-starred-list",
+        "pytest-named-in-an-f-string",
+        "pytest-named-in-a-variable",
+        "mark-set-on-a-module-found-by-a-computed-name",
+        "mark-read-on-a-module-found-by-a-computed-name",
+        "mark-named-in-a-string",
+        "mark-named-as-a-keyword",
+        "test-case-named-in-a-string",
+        "getattr-of-a-computed-name-of-pytest",
     ],
 )
 def test_a_skip_in_an_added_test_pytest_may_not_collect_is_an_item(
@@ -1986,7 +2004,7 @@ def test_a_skip_in_an_added_test_pytest_may_not_collect_is_an_item(
         ("", "module = pytest" + MARKED_OFF),
     ],
     ids=[
-        "mark",
+        "a-mark",
         "object-base",
         "unittest-base",
         "imported-unittest-base",
