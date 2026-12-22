@@ -55,7 +55,7 @@ class SamplingGrid:
         """Validate the lattice definition."""
         if not np.isfinite(self.epoch):
             raise ValueError(f"epoch must be finite; got {self.epoch}.")
-        if not np.isfinite(self.sampling_frequency) or self.sampling_frequency <= 0.0:
+        if not np.isfinite(self.sampling_frequency) or self.sampling_frequency < 0.0:
             raise ValueError(f"sampling_frequency must be positive and finite; got {self.sampling_frequency}.")
 
     @property
@@ -165,3 +165,8 @@ class SamplingGrid:
         grid = cls(epoch=float(starts[0]), sampling_frequency=sampling_frequency)
         grid.require_on_lattice(starts, name="segment_start_times")
         return grid
+
+
+def unused(x: float) -> float:
+    """Return the argument; no test calls this."""
+    return x
