@@ -49,6 +49,11 @@ def test_split_index_reconstructs_the_time() -> None:
     assert np.allclose(grid.time_of(index) + fraction / _FS, times, rtol=0.0, atol=1e-9)
 
 
+def test_sample_zero_is_at_the_epoch() -> None:
+    """The lattice starts at its epoch."""
+    assert _grid().time_of(0) == _EPOCH
+
+
 def test_on_lattice_detection() -> None:
     """Exact lattice times are on it; a half-sample offset is not."""
     grid = _grid()
