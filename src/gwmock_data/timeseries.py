@@ -337,10 +337,17 @@ class TimeSeries:
     def from_pycbc(
         cls, series: pycbc.types.TimeSeries, *, name: str | None = None, unit: str | None = None
     ) -> TimeSeries:
-        """Return a series with the samples and timing of a PyCBC ``TimeSeries``."""
+        """Return a series with the samples and timing of a PyCBC ``TimeSeries``.
+
+        Raises:
+            ValueError: If the PyCBC series has no start time (it was built with ``epoch=None``).
+        """
+        start_time = series.start_time
+        if start_time is None:
+            raise ValueError("a TimeSeries needs a start time; this PyCBC series has none (its epoch is None).")
         return cls(
             np.asarray(series.numpy()),
-            t0=float(series.start_time),
+            t0=float(start_time),
             sample_rate=float(series.sample_rate),
             name=name,
             unit=unit,

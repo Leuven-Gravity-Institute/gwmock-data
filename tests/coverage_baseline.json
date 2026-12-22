@@ -13,7 +13,7 @@
     },
     "src/gwmock_data/hdf5/_writer.py": {
         "branches": 97.82,
-        "lines": 99.42
+        "lines": 99.44
     },
     "src/gwmock_data/injection.py": {
         "branches": 100.0,
@@ -45,7 +45,7 @@
     },
     "src/gwmock_data/timeseries.py": {
         "branches": 100.0,
-        "lines": 98.78
+        "lines": 99.4
     },
     "src/gwmock_data/version.py": {
         "branches": 100.0,
