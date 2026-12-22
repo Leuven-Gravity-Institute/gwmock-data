@@ -53,6 +53,8 @@ dev = [
   "pytest-mock>=3.17.0",
   "pytest>=9.2.0",
   "mutmut>=3.10.0",
+  # Exact: a new release can report errors in unchanged code.
+  "pyright==1.1.414",
   "zizmor>=1.33.1",
 ]
 docs = ["zensical>=0.1.7", "mkdocstrings-python>=2.0.11"]
@@ -111,6 +113,25 @@ floor = 95.0
 src = ["src"]
 tests = ["tests"]
 record = "tests/spec_changes.toml"
+
+[tool.pyright]
+# Needs the pycbc extra installed: a type from a missing package is unknown, which hides errors.
+include = ["src/gwmock_data"]
+pythonVersion = "3.13"        # the oldest supported Python
+# Every file passes the default mode. These pass strict mode too; add new files here. The others use
+# packages without type stubs (astropy, GWpy, PyCBC) or check their callers' input at run time,
+# which strict mode reports as unnecessary.
+strict = [
+  "src/gwmock_data/__init__.py",
+  "src/gwmock_data/_optional.py",
+  "src/gwmock_data/hdf5/__init__.py",
+  "src/gwmock_data/hdf5/_writer.py",
+  "src/gwmock_data/injection.py",
+  "src/gwmock_data/io/__init__.py",
+  "src/gwmock_data/io/hdf5.py",
+  "src/gwmock_data/sampling_grid.py",
+  "src/gwmock_data/version.py",
+]
 
 [tool.pytest.ini_options]
 addopts = "--cov-report xml:coverage.xml --cov src --cov-append -m 'not integration' --cov-report=term-missing"

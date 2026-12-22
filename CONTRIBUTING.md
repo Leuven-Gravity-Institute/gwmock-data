@@ -78,6 +78,16 @@ submitting a pull request—this guide will help you get started.
     uv run pytest
     ```
 
+    Types are checked with [pyright](https://microsoft.github.io/pyright/), in CI and by the
+    pre-commit hook. It needs PyCBC installed, or the types that come from it go unchecked:
+
+    ```shell
+    uv run --extra pycbc pyright
+    ```
+
+    The files listed under `strict` in `[tool.pyright]` (`pyproject.toml`) are checked in strict
+    mode; add new files to that list.
+
     Mutation testing checks that the tests actually fail when the code is wrong. It mutates a copy of
     the source under `mutants/` and is much slower than the unit suite, so run it on the code you
     touched rather than the whole package:
