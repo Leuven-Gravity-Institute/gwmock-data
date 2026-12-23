@@ -22,7 +22,7 @@ A comparison that is right as it stands is listed in ``pyproject.toml``, with th
 
 An entry covers every occurrence of its code in that function. One that matches nothing is only noted: a
 pull request that changes this list may not change code, so an entry is added before the code that needs
-it and removed after the code is gone.
+it and removed after the code is gone. Until then it still applies if the same code comes back.
 
 The rules read names and syntax, not types, and do not follow a value from one statement to the next:
 

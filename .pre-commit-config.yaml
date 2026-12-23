@@ -75,6 +75,8 @@ repos:
             # replacing a standard module.
             entry: python -I scripts/numerical_lint.py src
             language: python
+            # Shows the notes on unused entries, which do not fail the hook.
+            verbose: true
             pass_filenames: false
             files: ^(src/.*\.py|scripts/numerical_lint\.py|pyproject\.toml)$
           - id: zizmor
