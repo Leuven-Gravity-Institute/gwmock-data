@@ -124,7 +124,7 @@ floor = 95.0
 
 [tool.numerical-lint]
 # scripts/numerical_lint.py (a commit hook) says what its rules are. Each entry is a line of `src` that
-# is right although a rule matches it; an entry that no longer matches anything has to go.
+# is right although a rule matches it.
 [[tool.numerical-lint.allow]]
 rule = "NUM002"
 where = "src/gwmock_data/multichannel.py::_validate_aligned_channels"

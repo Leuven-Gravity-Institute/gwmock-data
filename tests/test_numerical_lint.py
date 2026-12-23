@@ -25,6 +25,7 @@ class TestTolerance:
             "np.isclose(a, b, 1e-6)",
             "jnp.allclose(a, b)",
             "isclose(a, b)",
+            "self.math.isclose(a, b)",
             "def f():\n    from math import isclose\ndef g(a, b):\n    return np.isclose(a, b)",
             "def f(a, b):\n    return [np.allclose(x, y) for x, y in zip(a, b)]",
         ],
@@ -63,6 +64,11 @@ class TestExactComparison:
             "t0 + n * dt == t1",
             "float(end_time) == x",
             "abs(-frac) == 0.0",
+            "offset + start_time == 0",
+            "start_time + offset == 0",
+            "series.gps_time == expected",
+            "series.sample_times == expected",
+            "series.t0.gps_seconds == expected",
             "offset_samples == expected",
             "0 < n == offset * rate",
             "class A:\n    def f(self):\n        return self._epoch != 1.4e9",
@@ -86,6 +92,7 @@ class TestExactComparison:
             "len(times) == 3",
             "runtime == 1",
             "sample_rate == other.sample_rate",
+            "times.sample_rate == other",
             "t0 is None",
         ],
     )
@@ -191,7 +198,7 @@ class TestCommand:
         ("old", "new"), [("NUM002", "NUM001"), ("A.f", "A.g"), ("src/a.py", "src/b.py"), ("other.t0", "other.t1")]
     )
     def test_an_entry_allows_nothing_else(self, project, capsys, old, new):
-        """One that differs in rule, place or code leaves the violation, and is reported itself."""
+        """One that differs in rule, place or code leaves the violation, and is noted itself."""
         (project / "pyproject.toml").write_text(_ENTRY.replace(old, new))
         assert main(["src"]) == 1
         out = capsys.readouterr().out
@@ -207,7 +214,20 @@ class TestCommand:
         assert "an allow entry needs" in out
         assert "src/a.py:3: NUM002" in out
 
-    def test_a_directory_without_python_files_is_an_error(self, project, capsys):
+    def test_an_entry_may_come_before_its_code_and_stay_after_it(self, project, capsys):
+        """Changing an allowed line passes at each of its steps: new entry, code, old entry removed."""
+        new_entry = _ENTRY.replace("other.t0", "peer.t0")
+        for entries, code in [(_ENTRY + new_entry, "other"), (_ENTRY + new_entry, "peer"), (new_entry, "peer")]:
+            (project / "pyproject.toml").write_text(entries)
+            (project / "src" / "a.py").write_text(
+                f"class A:\n    def f(self, {code}):\n        return self.t0 == {code}.t0\n"
+            )
+            assert main(["src"]) == 0
+            assert capsys.readouterr().out.count("note: ") == entries.count("[[") - 1
+
+    @pytest.mark.parametrize("directories", [["source"], ["src", "source"]])
+    def test_a_directory_without_python_files_is_an_error(self, project, capsys, directories):
         """A mistyped directory does not pass as clean."""
-        assert main(["source"]) == 1
-        assert "no Python file" in capsys.readouterr().out
+        (project / "pyproject.toml").write_text(_ENTRY)
+        assert main(directories) == 1
+        assert "no Python file under source" in capsys.readouterr().out

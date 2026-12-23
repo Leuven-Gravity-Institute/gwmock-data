@@ -20,8 +20,9 @@ A comparison that is right as it stands is listed in ``pyproject.toml``, with th
     code = "self.t0 != other.t0"
     reason = "..."
 
-An entry covers every occurrence of its code in that function. One that matches nothing is an error too,
-so the list holds no leftovers.
+An entry covers every occurrence of its code in that function. One that matches nothing is only noted: a
+pull request that changes this list may not change code, so an entry is added before the code that needs
+it and removed after the code is gone.
 
 The rules read names and syntax, not types, and do not follow a value from one statement to the next:
 
@@ -90,13 +91,14 @@ def _kind(node: ast.AST) -> str:
     if isinstance(node, ast.UnaryOp):
         return _kind(node.operand)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add | ast.Sub | ast.Mult | ast.Div):
-        return _kind(node.left) or _kind(node.right)
+        kinds = {_kind(node.left), _kind(node.right)}
+        return "time" if "time" in kinds else max(kinds)
     if isinstance(node, ast.Call):
         return _kind(node.args[0]) if node.args and _last_name(node.func) in _WRAPPERS else ""
     words = _last_name(node).lower().strip("_").split("_")
     while len(words) > 1 and words[-1] in _SUFFIXES:
         words.pop()
-    if isinstance(node, ast.Attribute) and words[0] in _SUFFIXES:  # t0.value
+    if isinstance(node, ast.Attribute) and len(words) == 1 and words[0] in _SUFFIXES:  # t0.value
         return _kind(node.value)
     return "time" if words[-1] in _TIMES else "position" if words[-1] in _POSITIONS else ""
 
@@ -126,7 +128,7 @@ def _lacks_atol(node: ast.AST) -> bool:
     return (
         isinstance(node, ast.Call)
         and _last_name(node.func) in {"allclose", "isclose"}
-        and not (isinstance(node.func, ast.Attribute) and _last_name(node.func.value) == "math")
+        and ast.unparse(node.func) != "math.isclose"
         and len(node.args) <= _ATOL_POSITION
         and not any(isinstance(argument, ast.Starred) for argument in node.args)
         and not any(keyword.arg in {"atol", None} for keyword in node.keywords)
@@ -201,16 +203,20 @@ def main(directories: list[str]) -> int:
             allowed.add((entry["rule"], entry["where"], entry["code"]))
         else:
             problems.append(f"pyproject.toml: an allow entry needs rule, where, code and a reason, no more: {entry}")
-    files = sorted(file for directory in directories for file in Path(directory).rglob("*.py"))
-    if not files:
-        problems.append(f"no Python file under {directories}")
-    violations = [found for file in files for found in check(file.as_posix(), file.read_text(encoding="utf-8"))]
+    files = []
+    for directory in directories:
+        found = sorted(Path(directory).rglob("*.py"))
+        files += found
+        if not found:
+            problems.append(f"no Python file under {directory}")
+    violations = [hit for file in files for hit in check(file.as_posix(), file.read_text(encoding="utf-8"))]
     for path, line, rule, where, code in violations:
         if (rule, where, code) not in allowed:
             problems.append(f"{path}:{line}: {rule} {MESSAGES[rule]}: {code}")
     for rule, where, code in sorted(allowed - {(found.rule, found.where, found.code) for found in violations}):
-        problems.append(f"pyproject.toml: this allow entry matches nothing: {rule} {where}: {code}")
-    print(*problems, sep="\n", end="\n" if problems else "")
+        print(f"note: pyproject.toml: this allow entry matches nothing: {rule} {where}: {code}")
+    for problem in problems:
+        print(problem)
     return 1 if problems else 0
 
 
