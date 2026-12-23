@@ -188,7 +188,9 @@ def resample_uniform_sinc(
         index: Sample positions to evaluate at, any shape: fractional, or, with ``fraction``, whole
             numbers (an integer array).
         fraction: Offset added to each position of ``index``, in samples; a scalar or an array
-            broadcastable to ``index``. Any size, though its precision is that of its own magnitude.
+            broadcastable to ``index``. Its precision is that of its own magnitude. A position whose
+            ``index`` or ``fraction`` is beyond ``2**61`` samples counts as outside the series, even if
+            the two cancel.
         taps: Number of kernel taps.
         beta: Kaiser window shape parameter.
 

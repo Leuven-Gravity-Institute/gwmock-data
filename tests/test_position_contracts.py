@@ -19,7 +19,6 @@ from hypothesis import strategies as st
 
 from gwmock_data import MultichannelTimeSeries
 from gwmock_data.injection import (
-    NO_OP_SHIFT_SAMPLES,
     alignment_tolerance,
     inject,
     is_aligned,
@@ -38,6 +37,11 @@ slow_contract = settings(contract, max_examples=60)
 
 #: Largest error of one correctly rounded operation whose result is at most 1.
 HALF_ULP_OF_ONE = Fraction(1, 2**53)
+
+#: The documented limits, written out here so that changing one in the package breaks a contract: the
+#: fraction of a sample LALSimulation rounds away, and the size from which a number of samples is far.
+NO_OP_SHIFT = 1e-4
+FAR = 2**61
 
 #: Largest difference, relative to the peak, between two evaluations of the kernel at one position.
 KERNEL_ROUNDING = 1e-14
@@ -176,8 +180,8 @@ def test_alignment_is_the_distance_to_a_whole_sample(offset: float, tolerance: f
 @contract
 @given(whole=st.integers(-(2**30), 2**30), fraction=st.floats(-0.02, 0.02), tolerance=tolerances, on_grid=st.booleans())
 @example(whole=0, fraction=2e-3, tolerance=1e-2, on_grid=False)
-@example(whole=0, fraction=NO_OP_SHIFT_SAMPLES, tolerance=0.0, on_grid=False)
-@example(whole=0, fraction=-NO_OP_SHIFT_SAMPLES, tolerance=0.0, on_grid=False)
+@example(whole=0, fraction=NO_OP_SHIFT, tolerance=0.0, on_grid=False)
+@example(whole=0, fraction=-NO_OP_SHIFT, tolerance=0.0, on_grid=False)
 @example(whole=0, fraction=2e-3, tolerance=1e-3, on_grid=True)
 def test_rounding_moves_a_series_only_as_far_as_allowed(
     whole: int, fraction: float, tolerance: float, on_grid: bool
@@ -185,7 +189,7 @@ def test_rounding_moves_a_series_only_as_far_as_allowed(
     """Whole samples are used up to the no-op shift, and beyond it only for a series declared on the grid."""
     offset = whole + fraction
     moved = abs(Fraction(offset) - round(offset))
-    small = moved <= Fraction(NO_OP_SHIFT_SAMPLES)
+    small = moved <= Fraction(NO_OP_SHIFT)
 
     if on_grid and not small and moved > Fraction(tolerance):
         with pytest.raises(ValueError, match="declared on the grid"):
@@ -258,9 +262,17 @@ def test_a_position_a_hair_before_a_sample_has_its_value(seed: int, index: int, 
 @example(size=5, index=2**63 - 1, fraction=2.0**63)
 @example(size=5, index=-(2**63), fraction=-(2.0**63))
 @example(size=5, index=0, fraction=math.nan)
+@example(size=5, index=FAR, fraction=-float(FAR))
+@example(size=5, index=FAR + 2, fraction=-float(FAR))
+@example(size=5, index=-FAR, fraction=float(FAR))
+@example(size=5, index=-FAR - 512, fraction=float(FAR + 512))
 def test_only_positions_inside_the_series_have_a_value(size: int, index: int, fraction: float) -> None:
-    """From the first sample to the last a series of ones gives one, and anywhere else nothing."""
-    inside = math.isfinite(fraction) and 0 <= index + Fraction(fraction) <= size - 1
+    """From the first sample to the last a series of ones gives one, and anywhere else nothing.
+
+    Two numbers that are far each, and only cancel each other, give nothing either.
+    """
+    near = math.isfinite(fraction) and max(abs(index), abs(math.floor(fraction))) <= FAR
+    inside = near and 0 <= index + Fraction(fraction) <= size - 1
 
     value = resample_uniform_sinc(np.ones(size), np.array([index]), fraction=fraction)
 
@@ -332,8 +344,8 @@ def test_a_series_lands_at_the_time_it_carries(
     placed = place(float(epoch), start, rate, burst(np.arange(size)), tapered=True)
 
     # A smaller offset than the no-op shift is rounded away, which moves the burst by that much.
-    rounded = abs(offset - round(offset)) <= NO_OP_SHIFT_SAMPLES
-    allowed = 1e-9 + (np.pi * NO_OP_SHIFT_SAMPLES if rounded else 0.0)
+    rounded = abs(offset - round(offset)) <= NO_OP_SHIFT
+    allowed = 1e-9 + (np.pi * NO_OP_SHIFT if rounded else 0.0)
     np.testing.assert_allclose(placed, burst(np.arange(size) - offset), rtol=0.0, atol=allowed)
 
 
