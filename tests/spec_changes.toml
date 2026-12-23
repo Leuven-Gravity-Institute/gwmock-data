@@ -868,3 +868,11 @@ reason = "Adds the numerical-lint hook; every other hook is unchanged."
 [[change]]
 item = "setting-changed: pyproject.toml [tool.suiteguard.spec]"
 reason = "Also watches [tool.numerical-lint] and scripts/numerical_lint.py. The other settings listed are suiteguard's defaults, which naming any replaces."
+
+[[change]]
+item = "setting-changed: .pre-commit-config.yaml"
+reason = "The pyright hook runs scripts/type_check.py: the same check in an environment of its own with Python 3.13, so that it works whichever Python the project uses. On Windows, where PyCBC cannot be installed and the hook failed before pyright ran, it skips and says so. The pyright job in CI is unchanged. Every other hook is unchanged."
+
+[[change]]
+item = "setting-changed: .github/workflows/ci.yml"
+reason = "Only a comment changed: it gave the pyright hook's old language as the reason pre-commit.ci cannot run it."
