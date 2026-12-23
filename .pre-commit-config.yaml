@@ -69,6 +69,16 @@ repos:
 
     - repo: local
       hooks:
+          - id: numerical-lint
+            name: numerical lint (tolerances, exact times, empty input)
+            # Standard library only, so pre-commit.ci can run it. -I keeps a file beside the script from
+            # replacing a standard module.
+            entry: python -I scripts/numerical_lint.py src
+            language: python
+            # Shows the notes on unused entries, which do not fail the hook.
+            verbose: true
+            pass_filenames: false
+            files: ^(src/.*\.py|scripts/numerical_lint\.py|pyproject\.toml)$
           - id: zizmor
             name: zizmor (GitHub Actions security)
             entry: uv run zizmor .github/workflows

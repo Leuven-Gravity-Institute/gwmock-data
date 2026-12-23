@@ -88,6 +88,20 @@ submitting a pull request—this guide will help you get started.
     The files listed under `strict` in `[tool.pyright]` (`pyproject.toml`) are checked in strict
     mode; add new files to that list.
 
+    A pre-commit hook also looks in `src` for three numerical mistakes that Ruff does not know:
+    `allclose` or `isclose` without `atol`, `==` or `!=` on a time or a sample position, and a
+    validator that raises on `any` or `all` of an array and never looks at its size:
+
+    ```shell
+    python -I scripts/numerical_lint.py src
+    ```
+
+    If a line it reports is right as it stands, add it to `[[tool.numerical-lint.allow]]`
+    (`pyproject.toml`) with the reason. That relaxes a check, so it goes in a pull request of its own
+    (see below), before the one with the code. When such a line moves or changes, add the new entry
+    first, then change the code, then remove the old entry; the script notes entries that match
+    nothing.
+
     Mutation testing checks that the tests actually fail when the code is wrong. It mutates a copy of
     the source under `mutants/` and is much slower than the unit suite, so run it on the code you
     touched rather than the whole package:
