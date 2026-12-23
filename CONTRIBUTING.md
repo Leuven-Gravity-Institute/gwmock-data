@@ -146,14 +146,15 @@ submitting a pull request—this guide will help you get started.
     every kind of item, how changed calls and their tolerances are compared, and what the check
     cannot see.
 
-    You can run the checks locally, with `main` merged into your branch. Remove the two `work`
-    directories before you run them again:
+    You can run the checks locally, with `main` merged into your branch. These commands put a copy of
+    `main` and their results in a new temporary directory:
 
     ```shell
-    git clone --quiet --branch main https://github.com/Leuven-Gravity-Institute/gwmock-data.git ../gwmock-data-main
-    uvx suiteguard@0.1.0 spec --base ../gwmock-data-main --head .
-    UV_PYTHON=3.13 uvx suiteguard@0.1.0 base-tests --base ../gwmock-data-main --head . --work ../work-base-tests
-    UV_PYTHON=3.13 uvx suiteguard@0.1.0 coverage check --base ../gwmock-data-main --head . --work ../work-coverage
+    work=$(mktemp -d)
+    git clone --quiet --branch main https://github.com/Leuven-Gravity-Institute/gwmock-data.git "$work/main"
+    uvx suiteguard@0.1.0 spec --base "$work/main" --head .
+    UV_PYTHON=3.13 uvx suiteguard@0.1.0 base-tests --base "$work/main" --head . --work "$work/base-tests"
+    UV_PYTHON=3.13 uvx suiteguard@0.1.0 coverage check --base "$work/main" --head . --work "$work/coverage"
     ```
 
     To write the coverage baseline for your branch:
