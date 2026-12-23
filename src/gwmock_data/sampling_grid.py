@@ -105,7 +105,10 @@ class SamplingGrid:
         """
         exact = self.index_of(gps_time)
         index = np.floor(exact)
-        return index.astype(np.int64), exact - index
+        fraction = exact - index
+        # Just before sample zero the difference can round up to 1, which is the next sample itself.
+        rounded_up = fraction >= 1.0
+        return (index + rounded_up).astype(np.int64), fraction - rounded_up
 
     def is_on_lattice(self, gps_time: np.ndarray | float) -> np.ndarray:
         """Return whether each *gps_time* coincides with a lattice sample."""
