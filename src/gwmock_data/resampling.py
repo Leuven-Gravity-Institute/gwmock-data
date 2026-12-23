@@ -188,7 +188,9 @@ def resample_uniform_sinc(
         index: Sample positions to evaluate at, any shape: fractional, or, with ``fraction``, whole
             numbers (an integer array).
         fraction: Offset added to each position of ``index``, in samples; a scalar or an array
-            broadcastable to ``index``. Any size, though its precision is that of its own magnitude.
+            broadcastable to ``index``. Its precision is that of its own magnitude. A position whose
+            ``index`` or ``fraction`` is beyond ``2**61`` samples counts as outside the series, even if
+            the two cancel.
         taps: Number of kernel taps.
         beta: Kaiser window shape parameter.
 
@@ -235,7 +237,8 @@ def _resample_block(
 ) -> np.ndarray:
     """Evaluate :func:`resample_uniform_sinc` at one block of positions.
 
-    Each position is the whole sample ``base_int`` plus ``frac`` in ``[0, 1)``; the kernel is validated.
+    Each position is the whole sample ``base_int`` plus ``frac`` in ``[0, 1]``, which is 1 only when an
+    offset just below a whole sample rounds onto it; the kernel is validated.
     """
     n = samples.shape[0]
     half = (taps - 1) // 2
@@ -275,7 +278,7 @@ def _resample_block(
         else:
             window = np.polynomial.chebyshev.chebval(2.0 * v - 1.0, coefficients)
         # sinc(x) = sin(pi*x)/(pi*x), from the hoisted sine. `x == 0` happens only at `frac == 0`
-        # and `offset == 0`, where sinc is 1; the divisor is substituted there rather than the
+        # and `offset == 0`, or both 1, where sinc is 1; the divisor is substituted there rather than the
         # quotient patched afterwards, so the invalid division never happens at all.
         numerator = hoisted_sine if offset % 2 == 0 else -hoisted_sine
         at_zero = x == 0.0
