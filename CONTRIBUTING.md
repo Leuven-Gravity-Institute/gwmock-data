@@ -90,7 +90,7 @@ submitting a pull request—this guide will help you get started.
 
     A pre-commit hook also looks in `src` for three numerical mistakes that Ruff does not know:
     `allclose` or `isclose` without `atol`, `==` or `!=` on a time or a sample position, and a
-    validator that raises if `any`, or if not `all`, of an array and never looks at its size:
+    validator that raises on `any` or `all` of an array and never looks at its size:
 
     ```shell
     python -I scripts/numerical_lint.py src

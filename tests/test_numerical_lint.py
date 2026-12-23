@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import operator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from numerical_lint import check, main
@@ -25,7 +27,7 @@ class TestTolerance:
             "np.isclose(a, b, 1e-6)",
             "jnp.allclose(a, b)",
             "isclose(a, b)",
-            "import math\nnp.isclose(a, b)",
+            "def f():\n    from math import isclose\ndef g(a, b):\n    return np.isclose(a, b)",
             "def f(a, b):\n    return [np.allclose(x, y) for x, y in zip(a, b)]",
         ],
     )
@@ -40,9 +42,7 @@ class TestTolerance:
             "np.isclose(a, b, 1e-6, 0.0)",
             "np.allclose(a, b, **tolerances)",
             "np.allclose(*arguments)",
-            "import math\nmath.isclose(a, b)",  # its abs_tol is 0 by default
-            "import math as m\nm.isclose(a, b)",
-            "from math import isclose\nisclose(a, b)",
+            "math.isclose(a, b)",  # its abs_tol is 0 by default
             "np.testing.assert_allclose(a, b)",  # so is its atol
         ],
     )
@@ -126,8 +126,33 @@ class TestEmptyInput:
         ],
     )
     def test_is_silent(self, source):
-        """Empty input is handled, nothing is raised, or the reduction is Python's own."""
+        """Empty input is handled or raises, nothing is raised, or the reduction is Python's own."""
         assert _rules(source) == []
+
+    _FORMS = (
+        "{}",
+        "not {}",
+        "bool({})",
+        "np.logical_not({})",
+        "({}) == False",
+        "({}) is False",
+        "({}) != True",
+        "({}) is True",
+        "(flag and {})",
+        "(flag or {})",
+        "(1 if {} else 0)",
+    )
+
+    @pytest.mark.parametrize("outer", _FORMS)
+    @pytest.mark.parametrize("inner", _FORMS)
+    @pytest.mark.parametrize("reduction", ["np.any(x)", "np.all(x)"])
+    def test_a_condition_that_lets_empty_input_pass_is_reported(self, outer, inner, reduction):
+        """Whatever surrounds the reduction, if the condition can be false for no elements."""
+        condition = outer.format(inner.format(reduction))
+        numpy = SimpleNamespace(any=any, all=all, logical_not=operator.not_)
+        raises = [eval(condition, {"np": numpy, "x": [], "flag": flag}) for flag in (False, True)]  # noqa: S307
+        if not all(raises):
+            assert set(_rules(f"def f(x, flag):\n    if {condition}:\n        raise ValueError")) == {"NUM003"}
 
 
 _ENTRY = """
