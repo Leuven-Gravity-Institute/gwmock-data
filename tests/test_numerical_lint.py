@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import operator
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from numerical_lint import check, main
@@ -146,13 +144,11 @@ class TestEmptyInput:
     @pytest.mark.parametrize("outer", _FORMS)
     @pytest.mark.parametrize("inner", _FORMS)
     @pytest.mark.parametrize("reduction", ["np.any(x)", "np.all(x)"])
-    def test_a_condition_that_lets_empty_input_pass_is_reported(self, outer, inner, reduction):
-        """Whatever surrounds the reduction, if the condition can be false for no elements."""
+    def test_every_condition_is_reported_but_the_two_that_raise(self, outer, inner, reduction):
+        """Whatever surrounds the reduction; alone, ``all`` is true for no elements and ``any`` false."""
         condition = outer.format(inner.format(reduction))
-        numpy = SimpleNamespace(any=any, all=all, logical_not=operator.not_)
-        raises = [eval(condition, {"np": numpy, "x": [], "flag": flag}) for flag in (False, True)]  # noqa: S307
-        if not all(raises):
-            assert set(_rules(f"def f(x, flag):\n    if {condition}:\n        raise ValueError")) == {"NUM003"}
+        expected = set() if condition in {"np.all(x)", "not np.any(x)"} else {"NUM003"}
+        assert set(_rules(f"def f(x, flag):\n    if {condition}:\n        raise ValueError")) == expected
 
 
 _ENTRY = """

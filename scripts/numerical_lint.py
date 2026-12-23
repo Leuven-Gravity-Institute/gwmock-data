@@ -30,11 +30,13 @@ The rules read names and syntax, not types, and do not follow a value from one s
 - NUM002 knows a time or a position by the last word of its name (``start_time``, ``t0``, ``frac``), so it
   misses one called ``x`` or ``startTime``, a key (``row["t0"]``) and most calls (``max(times)``). It
   takes a position for an index only beside an integer literal, so it reports ``offset == n - 1``.
-- NUM003 sees a reduction written in the condition of an ``if`` whose own body raises: not one stored in
-  a variable first, one in an ``assert``, or a ``raise`` in an ``else`` or a nested block. It accepts any
+- NUM003 sees ``np.any(x)`` or ``x.any()`` written in the condition of an ``if`` whose own body raises: not
+  one stored in a variable first, one in an ``assert``, or a ``raise`` in an ``else`` or a nested block. It
+  also misses Python's own ``any(x)`` and ``all(x)``, which are mostly for other things than arrays, and a
+  function imported under its own name (``from numpy import any``) or fetched by ``getattr``. It accepts any
   use of ``size`` or ``len`` in the function, whichever array it is for. It does not work out what a
-  condition is for no elements, so of those that raise then it knows only ``if all(...)`` and
-  ``if not any(...)``, and reports the others.
+  condition is for no elements, so of those that raise then it knows only ``if np.all(...)`` and
+  ``if not np.any(...)``, and reports the others.
 """
 
 from __future__ import annotations
