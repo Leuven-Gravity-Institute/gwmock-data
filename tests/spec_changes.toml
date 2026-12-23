@@ -1,10 +1,9 @@
 # Spec-change record.
 #
 # A pull request that weakens the checks (removes a test or an assertion, adds a skip, loosens a
-# tolerance, adds a suppression comment, relaxes a checker setting, changes a check script,
-# lowers the coverage baseline or drops a test dependency)
-# changes no code, and adds one entry here per item that scripts/spec_check.py reports, with the
-# reason. Entries are only ever added. See "Run Tests" in CONTRIBUTING.md.
+# tolerance, adds a suppression comment, relaxes a checker setting, lowers the coverage baseline or
+# drops a test dependency) changes no code, and adds one entry here per item that
+# `suiteguard spec` reports, with the reason. Entries are only ever added. See CONTRIBUTING.md.
 #
 # [[change]]
 # item = "assert-removed: tests/test_sampling_grid.py::test_split_index_reconstructs_the_time"
@@ -857,3 +856,7 @@ reason = "Tests a check script that no longer judges pull requests; suiteguard, 
 [[change]]
 item = "setting-changed: .github/workflows/suiteguard.yml"
 reason = "Names the release v0.1.0 instead of a commit just before it, whose checks differ only in their docstrings, and drops the comment about the workflows it ran beside. The jobs, their trigger and their permissions are unchanged."
+
+[[change]]
+item = "setting-changed: pyproject.toml [tool.ruff]"
+reason = "Removes the per-file exception for scripts/base_tests.py, which no longer exists; the rules for every other file are unchanged."

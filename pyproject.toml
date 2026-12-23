@@ -92,41 +92,24 @@ fail_under = 0
 # An @overload is a type declaration whose body never runs.
 exclude_also = ["@overload"]
 
-[tool.base-tests]
-# scripts/base_tests.py: a pull request's code is judged with the base branch's copy of these
-# directories, and pytest loads only these plugins (autoloading is off).
-protected = ["tests"]
-plugins = ["pytest_cov", "pytest_mock"]
-sync-args = ["--group", "dev"]
-
-[tool.coverage-ratchet]
-# scripts/coverage_ratchet.py: each source file's line and branch coverage must equal its entry in
-# the baseline; lowering an entry is a weakening that scripts/spec_check.py reports. A new file
-# needs at least `floor` per cent of each.
-baseline = "tests/coverage_baseline.json"
-floor = 95.0
-
-[tool.spec-check]
-# scripts/spec_check.py: a pull request that weakens a check (removes a test or an assertion, adds a
-# skip, loosens a tolerance, relaxes a checker setting, ...) must declare it in the record and must
-# not change code under these source directories.
-src = ["src"]
-tests = ["tests"]
-record = "tests/spec_changes.toml"
-
 [tool.suiteguard.spec]
-# suiteguard (.github/workflows/suiteguard.yml) runs the same three checks as the scripts above and
-# is to replace them. Until then, keep these three tables equal to the three above.
+# suiteguard (.github/workflows/suiteguard.yml): a pull request that weakens a check (removes a test
+# or an assertion, adds a skip, loosens a tolerance, relaxes a checker setting, ...) must declare it
+# in the record and must not change code under these source directories.
 src = ["src"]
 tests = ["tests"]
 record = "tests/spec_changes.toml"
 
 [tool.suiteguard.base-tests]
+# A pull request's code is judged with the base branch's copy of these directories, and pytest loads
+# only these plugins (autoloading is off).
 protected = ["tests"]
 plugins = ["pytest_cov", "pytest_mock"]
 sync-args = ["--group", "dev"]
 
 [tool.suiteguard.coverage]
+# Each source file's line and branch coverage must equal its entry in the baseline; lowering an entry
+# is a weakening that has to be declared. A new file needs at least `floor` per cent of each.
 baseline = "tests/coverage_baseline.json"
 floor = 95.0
 
@@ -264,9 +247,6 @@ convention = "google"
 [tool.ruff.lint.per-file-ignores]
 # Ignore specific rules in the tests directory
 "tests/*" = ["S101", "ARG001", "PLC0415", "PLR2004"]
-# scripts/base_tests.py runs `uv` by name with arguments from the base branch's configuration (S603,
-# S607), and parses a JUnit report only after refusing any DTD, so no entity can be expanded (S314).
-"scripts/base_tests.py" = ["S314", "S603", "S607"]
 # S101: allow assert statements
 # ARG001: allow unused function arguments (common in fixtures)
 # PLC0415: allow import statements not at the top level
