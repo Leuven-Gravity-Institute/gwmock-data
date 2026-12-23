@@ -99,6 +99,15 @@ exclude_also = ["@overload"]
 src = ["src"]
 tests = ["tests"]
 record = "tests/spec_changes.toml"
+settings = [
+  "tool.pytest",
+  "tool.coverage",
+  "tool.ruff",
+  "tool.pyright",
+  "tool.mypy",
+  "tool.numerical-lint",
+]
+checkers = ["scripts/numerical_lint.py"]
 
 [tool.suiteguard.base-tests]
 # A pull request's code is judged with the base branch's copy of these directories, and pytest loads
@@ -112,6 +121,39 @@ sync-args = ["--group", "dev"]
 # is a weakening that has to be declared. A new file needs at least `floor` per cent of each.
 baseline = "tests/coverage_baseline.json"
 floor = 95.0
+
+[tool.numerical-lint]
+# scripts/numerical_lint.py (a commit hook) says what its rules are. Each entry is a line of `src` that
+# is right although a rule matches it; an entry that no longer matches anything has to go.
+[[tool.numerical-lint.allow]]
+rule = "NUM002"
+where = "src/gwmock_data/multichannel.py::_validate_aligned_channels"
+code = "s.t0 != ref.t0"
+reason = "Channels of one stack share one start time; they are not placed on each other's grid, so any difference is an error."
+
+[[tool.numerical-lint.allow]]
+rule = "NUM002"
+where = "src/gwmock_data/multichannel_series.py::MultichannelTimeSeries.__setitem__"
+code = "value.t0 != self[index].t0"
+reason = "A replacement channel takes over the start time of the one it replaces, so it has to be the same number."
+
+[[tool.numerical-lint.allow]]
+rule = "NUM002"
+where = "src/gwmock_data/multichannel_series.py::MultichannelTimeSeries.__eq__"
+code = "mine.t0 != theirs.t0"
+reason = "Equality of two series is exact, as it is for their samples."
+
+[[tool.numerical-lint.allow]]
+rule = "NUM002"
+where = "src/gwmock_data/resampling.py::_resample_block"
+code = "frac == 0.0"
+reason = "The position's fraction, split off exactly beforehand: the last sample is in range only when it is zero."
+
+[[tool.numerical-lint.allow]]
+rule = "NUM003"
+where = "src/gwmock_data/sampling_grid.py::SamplingGrid.require_on_lattice"
+code = "np.any(offenders)"
+reason = "No times means no time off the grid; from_segment_starts, which needs one, rejects empty input itself."
 
 [tool.pyright]
 # Needs the pycbc extra installed: a type from a missing package is unknown, which hides errors.

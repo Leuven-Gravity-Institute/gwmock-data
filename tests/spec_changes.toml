@@ -860,3 +860,11 @@ reason = "Names the release v0.1.0 instead of a commit just before it, whose che
 [[change]]
 item = "setting-changed: pyproject.toml [tool.ruff]"
 reason = "Removes the per-file exception for scripts/base_tests.py, which no longer exists; the rules for every other file are unchanged."
+
+[[change]]
+item = "setting-changed: .pre-commit-config.yaml"
+reason = "Adds the numerical-lint hook; every other hook is unchanged."
+
+[[change]]
+item = "setting-changed: pyproject.toml [tool.suiteguard.spec]"
+reason = "Also watches [tool.numerical-lint] and scripts/numerical_lint.py. The other settings listed are suiteguard's defaults, which naming any replaces."
