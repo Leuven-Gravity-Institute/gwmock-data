@@ -71,8 +71,9 @@ repos:
       hooks:
           - id: numerical-lint
             name: numerical lint (tolerances, exact times, empty input)
-            # Standard library only, so pre-commit.ci can run it.
-            entry: python scripts/numerical_lint.py src
+            # Standard library only, so pre-commit.ci can run it. -I keeps a file beside the script from
+            # replacing a standard module.
+            entry: python -I scripts/numerical_lint.py src
             language: python
             pass_filenames: false
             files: ^(src/.*\.py|scripts/numerical_lint\.py|pyproject\.toml)$

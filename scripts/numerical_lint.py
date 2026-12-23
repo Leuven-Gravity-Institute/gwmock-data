@@ -1,13 +1,14 @@
 """Report numerical mistakes that a general linter does not know.
 
-Usage: ``python scripts/numerical_lint.py DIRECTORY...``, from the directory of ``pyproject.toml``.
+Usage: ``python -I scripts/numerical_lint.py DIRECTORY...``, from the directory of ``pyproject.toml``.
+Without ``-I`` a file beside this one could replace a module of the standard library.
 
 NUM001: ``allclose`` or ``isclose`` without ``atol``. The default, 1e-8, is larger than any
     gravitational-wave strain, so two unrelated strain arrays compare as close.
 NUM002: ``==`` or ``!=`` on a time or a sample position. At GPS times near 1.4e9 s float64 resolves
     about 2.4e-7 s, so two ways to compute the same time can differ in the last bits.
-NUM003: a function that raises on ``any`` or ``all`` of an array and never looks at its size. Over no
-    elements ``any`` is false and ``all`` is true, so empty input passes the check.
+NUM003: a function that raises if ``any``, or if not ``all``, of an array and never looks at its size.
+    Over no elements ``any`` is false and ``all`` is true, so empty input passes the check.
 
 A comparison that is right as it stands is listed in ``pyproject.toml``, with the reason:
 
@@ -19,11 +20,18 @@ A comparison that is right as it stands is listed in ``pyproject.toml``, with th
     code = "self.t0 != other.t0"
     reason = "..."
 
-An entry that matches nothing is an error too, so the list holds no leftovers.
+An entry covers every occurrence of its code in that function. One that matches nothing is an error too,
+so the list holds no leftovers.
 
-The rules read names and syntax, not types. NUM002 knows a time or a position by the last word of its
-name (``start_time``, ``t0``, ``frac``), so it misses one called ``x``. NUM003 accepts any use of
-``size`` or ``len`` in the function, whichever array it is for.
+The rules read names and syntax, not types, and do not follow a value from one statement to the next:
+
+- NUM001 misses a function imported under another name.
+- NUM002 knows a time or a position by the last word of its name (``start_time``, ``t0``, ``frac``), so it
+  misses one called ``x`` or ``startTime``, a key (``row["t0"]``) and most calls (``max(times)``). It
+  takes a position for an index only beside an integer literal, so it reports ``offset == n - 1``.
+- NUM003 sees a reduction written in the condition of an ``if`` whose own body raises: not one stored in
+  a variable first, one in an ``assert``, or a ``raise`` in an ``else`` or a nested block. It accepts any
+  use of ``size`` or ``len`` in the function, whichever array it is for.
 """
 
 from __future__ import annotations
@@ -89,6 +97,8 @@ def _kind(node: ast.AST) -> str:
 
 
 def _is_int(node: ast.AST) -> bool:
+    if isinstance(node, ast.UnaryOp):  # -1
+        node = node.operand
     return isinstance(node, ast.Constant) and type(node.value) is int
 
 
@@ -106,12 +116,23 @@ def _compares_exactly(node: ast.AST) -> bool:
     return False
 
 
-def _lacks_atol(node: ast.AST) -> bool:
-    """Whether the node calls ``allclose`` or ``isclose`` of an array library without ``atol``."""
+def _names_from_math(tree: ast.AST) -> set[str]:
+    """Return the names a file gives to ``math`` and to what it imports from there."""
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names |= {alias.asname or alias.name for alias in node.names if alias.name == "math"}
+        elif isinstance(node, ast.ImportFrom) and node.module == "math":
+            names |= {alias.asname or alias.name for alias in node.names}
+    return names
+
+
+def _lacks_atol(node: ast.AST, from_math: set[str]) -> bool:
+    """Whether the node calls ``allclose`` or ``isclose`` without ``atol``, and not that of ``math``."""
     return (
         isinstance(node, ast.Call)
         and _last_name(node.func) in {"allclose", "isclose"}
-        and not (isinstance(node.func, ast.Attribute) and _last_name(node.func.value) == "math")
+        and _last_name(node.func.value if isinstance(node.func, ast.Attribute) else node.func) not in from_math
         and len(node.args) <= _ATOL_POSITION
         and not any(isinstance(argument, ast.Starred) for argument in node.args)
         and not any(keyword.arg in {"atol", None} for keyword in node.keywords)
@@ -126,10 +147,16 @@ def _own_nodes(root: ast.AST) -> Iterator[ast.AST]:
             yield from _own_nodes(child)
 
 
-def _reductions(test: ast.expr) -> list[ast.Call]:
-    """Return the calls of an array's ``any`` or ``all`` in a condition; the built-ins are not arrays'."""
-    calls = [node for node in ast.walk(test) if isinstance(node, ast.Call)]
-    return [call for call in calls if isinstance(call.func, ast.Attribute) and call.func.attr in {"any", "all"}]
+def _false_when_empty(test: ast.AST, *, negated: bool = False) -> Iterator[ast.AST]:
+    """Yield each ``any`` and each negated ``all`` of an array in a condition; the built-ins are not arrays'."""
+    if isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute) and test.func.attr in {"any", "all"}:
+        if test.func.attr == ("all" if negated else "any"):
+            yield test
+        return
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not | ast.Invert):
+        negated = not negated
+    for child in ast.iter_child_nodes(test):
+        yield from _false_when_empty(child, negated=negated)
 
 
 def _unguarded(nodes: list[ast.AST]) -> Iterator[ast.AST]:
@@ -142,7 +169,7 @@ def _unguarded(nodes: list[ast.AST]) -> Iterator[ast.AST]:
         return
     for node in nodes:
         if isinstance(node, ast.If) and any(isinstance(statement, ast.Raise) for statement in node.body):
-            yield from _reductions(node.test)
+            yield from _false_when_empty(node.test)
 
 
 def _scopes(root: ast.AST, name: str = "") -> Iterator[tuple[str, ast.AST]]:
@@ -156,9 +183,11 @@ def _scopes(root: ast.AST, name: str = "") -> Iterator[tuple[str, ast.AST]]:
 def check(path: str, source: str) -> list[Violation]:
     """Return the violations in one file, in the order of their lines."""
     found = []
-    for name, scope in _scopes(ast.parse(source, path)):
+    tree = ast.parse(source, path)
+    from_math = _names_from_math(tree)
+    for name, scope in _scopes(tree):
         nodes = list(_own_nodes(scope))
-        hits = [("NUM001", node) for node in nodes if _lacks_atol(node)]
+        hits = [("NUM001", node) for node in nodes if _lacks_atol(node, from_math)]
         hits += [("NUM002", node) for node in nodes if _compares_exactly(node)]
         hits += [("NUM003", node) for node in _unguarded(nodes)]
         found += [Violation(path, node.lineno, rule, f"{path}::{name}", ast.unparse(node)) for rule, node in hits]

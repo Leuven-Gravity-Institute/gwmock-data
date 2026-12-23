@@ -25,6 +25,7 @@ class TestTolerance:
             "np.isclose(a, b, 1e-6)",
             "jnp.allclose(a, b)",
             "isclose(a, b)",
+            "import math\nnp.isclose(a, b)",
             "def f(a, b):\n    return [np.allclose(x, y) for x, y in zip(a, b)]",
         ],
     )
@@ -39,7 +40,9 @@ class TestTolerance:
             "np.isclose(a, b, 1e-6, 0.0)",
             "np.allclose(a, b, **tolerances)",
             "np.allclose(*arguments)",
-            "math.isclose(a, b)",  # its abs_tol is 0 by default
+            "import math\nmath.isclose(a, b)",  # its abs_tol is 0 by default
+            "import math as m\nm.isclose(a, b)",
+            "from math import isclose\nisclose(a, b)",
             "np.testing.assert_allclose(a, b)",  # so is its atol
         ],
     )
@@ -78,6 +81,7 @@ class TestExactComparison:
             "abs(a.t0 - b.t0) <= tolerance",
             "offset % 2 == 0",
             "offset == 0",  # an index
+            "offset == -1",
             "times.size == 0",
             "times.dtype != np.float64",
             "n_samples == other.n_samples",
@@ -100,6 +104,8 @@ class TestEmptyInput:
         [
             "def f(x):\n    if np.any(x < 0):\n        raise ValueError",
             "def f(x):\n    if not np.all(x > 0):\n        raise ValueError",
+            "def f(x):\n    if ~np.all(x > 0):\n        raise ValueError",
+            "def f(x):\n    if not (ok and np.all(x > 0)):\n        raise ValueError",
             "def f(x):\n    if (x < 0).any() or strict:\n        raise ValueError",
             "def f(x):\n    def g():\n        return x.size\n    if np.any(x < 0):\n        raise ValueError",
         ],
@@ -114,6 +120,8 @@ class TestEmptyInput:
             "def f(x):\n    if x.size == 0 or np.any(x < 0):\n        raise ValueError",
             "def f(x):\n    if not len(x):\n        raise ValueError\n    if np.any(x < 0):\n        raise ValueError",
             "def f(x):\n    if np.any(x < 0):\n        return None",
+            "def f(x):\n    if np.all(x < 0):\n        raise ValueError",  # raises on empty input
+            "def f(x):\n    if not np.any(x):\n        raise ValueError",
             "def f(x):\n    if any(isinstance(y, str) for y in x):\n        raise TypeError",
         ],
     )
