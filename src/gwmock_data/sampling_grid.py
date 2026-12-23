@@ -101,8 +101,9 @@ class SamplingGrid:
         Returns:
             ``(index, fraction)`` with ``fraction`` in ``[0, 1)``, such that
             ``gps_time == time_of(index) + fraction * sample_spacing``. The fraction is what
-            the device must absorb for the sample to land on the lattice. A time closer before a
-            sample than float64 can tell counts as that sample: its index, and a fraction of 0.
+            the device must absorb for the sample to land on the lattice. Both come from the
+            position in float64: where that rounds to a whole sample, or its fraction rounds to 1,
+            the result is that sample and a fraction of 0, even for a time a hair before it.
         """
         exact = self.index_of(gps_time)
         index = np.floor(exact)
