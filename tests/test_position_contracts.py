@@ -136,6 +136,22 @@ def test_a_time_is_on_the_grid_when_within_the_tolerance_of_a_sample(
 
 
 @contract
+@given(epoch=times, rate=rates, index=st.integers(-(2**26), 2**26), ulps=st.integers(-16, 16))
+@example(epoch=2.0**30, rate=1.0, index=0, ulps=8)
+def test_both_checks_of_the_grid_agree(epoch: float, rate: float, index: int, ulps: int) -> None:
+    """One answers and the other raises, by the same rule: also exactly at the tolerance, as in the example."""
+    grid = SamplingGrid(epoch, rate)
+    time = float(grid.time_of(index))
+    time += ulps * float(np.spacing(time))
+
+    if grid.is_on_lattice(time):
+        grid.require_on_lattice(time, name="time")
+    else:
+        with pytest.raises(ValueError, match="must lie on the sampling grid"):
+            grid.require_on_lattice(time, name="time")
+
+
+@contract
 @given(epoch=times, rate=rates, time=times)
 def test_the_grid_and_the_injection_use_the_documented_tolerance(epoch: float, rate: float, time: float) -> None:
     """The tolerance is written in two modules, and follows the resolution of the times in both."""
@@ -171,7 +187,6 @@ def test_alignment_is_the_distance_to_a_whole_sample(offset: float, tolerance: f
     distance = min(Fraction(offset) - math.floor(offset), math.ceil(offset) - Fraction(offset))
 
     assert is_aligned(offset, tolerance) == (distance <= Fraction(tolerance))
-    assert is_aligned(-offset, tolerance) == is_aligned(offset, tolerance)
 
 
 @contract

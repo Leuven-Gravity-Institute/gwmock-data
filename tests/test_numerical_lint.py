@@ -237,3 +237,13 @@ class TestCommand:
         (project / "pyproject.toml").write_text(_ENTRY)
         assert main([]) == 1
         assert "no directory given" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("directories", [[""], ["src", ""]])
+    def test_an_empty_directory_name_is_an_error(self, project, capsys, directories):
+        """It does not stand for the working directory, which is not checked."""
+        (project / "pyproject.toml").write_text(_ENTRY)
+        (project / "outside.py").write_text("t0 == t1\n")
+        assert main(directories) == 1
+        out = capsys.readouterr().out
+        assert "an empty directory name was given" in out
+        assert "outside.py" not in out

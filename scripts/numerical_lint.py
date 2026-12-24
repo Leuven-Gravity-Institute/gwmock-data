@@ -207,6 +207,9 @@ def main(directories: list[str]) -> int:
         problems.append("no directory given: name at least one, such as src")
     files = []
     for directory in directories:
+        if not directory:  # Path("") is the working directory
+            problems.append("an empty directory name was given: is a variable unset?")
+            continue
         found = sorted(Path(directory).rglob("*.py"))
         files += found
         if not found:
