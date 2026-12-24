@@ -79,11 +79,17 @@ submitting a pull request—this guide will help you get started.
     ```
 
     Types are checked with [pyright](https://microsoft.github.io/pyright/), in CI and by the
-    pre-commit hook. It needs PyCBC installed, or the types that come from it go unchecked:
+    pre-commit hook:
 
     ```shell
-    uv run --extra pycbc pyright
+    python -I scripts/type_check.py
     ```
+
+    CI runs it on Linux with Python 3.13, for every pull request. It needs PyCBC installed, or the
+    types that come from it go unchecked, so the script gives it an environment of its own with
+    Python 3.13, whichever Python you use. On Windows, where PyCBC cannot be installed, the script
+    and the hook skip the check and say so. If PyCBC does not install on your machine for another
+    reason, skip the hook with `SKIP=pyright git commit ...` and leave the check to CI.
 
     The files listed under `strict` in `[tool.pyright]` (`pyproject.toml`) are checked in strict
     mode; add new files to that list.

@@ -79,7 +79,7 @@ jobs:
               run: uv run --frozen zizmor .github/workflows
 
     pyright:
-        # pre-commit.ci cannot run the pyright hook (language: system), so the
+        # pre-commit.ci cannot run the pyright hook, which needs uv, so the
         # type check runs here instead.
         runs-on: ubuntu-latest
         steps:

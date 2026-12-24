@@ -1,5 +1,5 @@
 ci:
-    # pre-commit.ci cannot run the zizmor and pyright hooks (language: system);
+    # pre-commit.ci cannot run the zizmor and pyright hooks, which need uv;
     # they run in the jobs of the same names in .github/workflows/ci.yml instead.
     skip: [zizmor, pyright]
 
@@ -87,8 +87,9 @@ repos:
             files: ^\.github/workflows/.*\.ya?ml$
           - id: pyright
             name: pyright (type check)
-            # With PyCBC installed, or the types that come from it go unchecked.
-            entry: uv run --extra pycbc pyright
-            language: system
+            entry: python -I scripts/type_check.py
+            language: python
+            # Shows the note where the check is skipped, which does not fail the hook.
+            verbose: true
             pass_filenames: false
-            files: ^(src/.*\.pyi?|pyproject\.toml|uv\.lock)$
+            files: ^(src/.*\.pyi?|scripts/type_check\.py|pyproject\.toml|uv\.lock)$
