@@ -231,3 +231,9 @@ class TestCommand:
         (project / "pyproject.toml").write_text(_ENTRY)
         assert main(directories) == 1
         assert "no Python file under source" in capsys.readouterr().out
+
+    def test_no_directory_is_an_error(self, project, capsys):
+        """A run that names nothing to check does not pass as clean."""
+        (project / "pyproject.toml").write_text(_ENTRY)
+        assert main([]) == 1
+        assert "no directory given" in capsys.readouterr().out
