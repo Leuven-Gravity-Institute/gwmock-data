@@ -876,3 +876,7 @@ reason = "The pyright hook runs scripts/type_check.py: the same check in an envi
 [[change]]
 item = "setting-changed: .github/workflows/ci.yml"
 reason = "Only a comment changed: it gave the pyright hook's old language as the reason pre-commit.ci cannot run it."
+
+[[change]]
+item = "checker-changed: scripts/numerical_lint.py"
+reason = "A run without a directory, which checked nothing and passed, is now an error. The rules and every run that names a directory are unchanged."

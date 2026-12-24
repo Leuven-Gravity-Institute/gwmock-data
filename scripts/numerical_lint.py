@@ -203,6 +203,8 @@ def main(directories: list[str]) -> int:
             allowed.add((entry["rule"], entry["where"], entry["code"]))
         else:
             problems.append(f"pyproject.toml: an allow entry needs rule, where, code and a reason, no more: {entry}")
+    if not directories:
+        problems.append("no directory given: name at least one, such as src")
     files = []
     for directory in directories:
         found = sorted(Path(directory).rglob("*.py"))
