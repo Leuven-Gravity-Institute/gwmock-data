@@ -892,3 +892,7 @@ reason = "The assertion compared the result for an offset with that for its nega
 [[change]]
 item = "checker-changed: scripts/numerical_lint.py"
 reason = "An empty directory name, which made it check the working directory, is now an error. The rules and every run that names its directories are unchanged."
+
+[[change]]
+item = "setting-changed: .github/workflows/suiteguard.yml"
+reason = "Moves suiteguard from 0.1.0 to 0.2.0, which also reports the configuration files that checkers read in place of pyproject.toml, such as pyrightconfig.json and ruff.toml, and pyright comments for a whole file. The checks that run and their settings are unchanged."

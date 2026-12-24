@@ -172,15 +172,15 @@ submitting a pull request—this guide will help you get started.
     ```shell
     work=$(mktemp -d)
     git clone --quiet --branch main https://github.com/Leuven-Gravity-Institute/gwmock-data.git "$work/main"
-    uvx suiteguard@0.1.0 spec --base "$work/main" --head .
-    UV_PYTHON=3.13 uvx suiteguard@0.1.0 base-tests --base "$work/main" --head . --work "$work/base-tests"
-    UV_PYTHON=3.13 uvx suiteguard@0.1.0 coverage check --base "$work/main" --head . --work "$work/coverage"
+    uvx suiteguard@0.2.0 spec --base "$work/main" --head .
+    UV_PYTHON=3.13 uvx suiteguard@0.2.0 base-tests --base "$work/main" --head . --work "$work/base-tests"
+    UV_PYTHON=3.13 uvx suiteguard@0.2.0 coverage check --base "$work/main" --head . --work "$work/coverage"
     ```
 
     To write the coverage baseline for your branch:
 
     ```shell
-    UV_PYTHON=3.13 uvx suiteguard@0.1.0 coverage update
+    UV_PYTHON=3.13 uvx suiteguard@0.2.0 coverage update
     ```
 
 8. Open a Pull Request
