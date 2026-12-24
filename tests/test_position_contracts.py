@@ -109,18 +109,14 @@ def test_whole_and_fraction_make_up_the_position(epoch: float, rate: float, time
 
 
 @contract
-@given(first=times, second=times, rate=rates)
-def test_being_on_the_grid_is_symmetric(first: float, second: float, rate: float) -> None:
-    """If one time is on the grid that starts at the other, the other is on the grid that starts at it."""
-    assert SamplingGrid(first, rate).is_on_lattice(second) == SamplingGrid(second, rate).is_on_lattice(first)
-
-
-@contract
 @given(epoch=times, rate=rates, index=st.integers(-(2**26), 2**26), ulps=st.integers(-(2**15), 2**15))
 def test_a_time_is_on_the_grid_when_within_the_tolerance_of_a_sample(
     epoch: float, rate: float, index: int, ulps: int
 ) -> None:
-    """Both checks of the grid follow the distance of the time to the nearest sample."""
+    """Both checks of the grid follow the distance of the time to the nearest sample.
+
+    The distance is the same from the other end: the epoch to the grid that starts at the time.
+    """
     grid = SamplingGrid(epoch, rate)
     time = float(grid.time_of(index))
     time += ulps * float(np.spacing(time))
@@ -129,6 +125,7 @@ def test_a_time_is_on_the_grid_when_within_the_tolerance_of_a_sample(
     # So close to the tolerance, the rounding of the position decides.
     assume(abs(distance - tolerance) > _rounding(position))
 
+    assert SamplingGrid(time, rate).is_on_lattice(epoch) == (distance < tolerance)
     if distance < tolerance:
         assert grid.is_on_lattice(time)
         assert grid.require_on_lattice(time, name="time") == round(position)
