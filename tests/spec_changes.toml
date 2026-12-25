@@ -900,3 +900,7 @@ reason = "Moves suiteguard from 0.1.0 to 0.2.0, which also reports the configura
 [[change]]
 item = "setting-changed: .github/workflows/suiteguard.yml"
 reason = "Moves suiteguard from 0.2.0 to 0.3.0, which also reports a test that is kept in its file but no longer runs, and an equality assertion rewritten to a weaker one. The checks that run and their settings are unchanged."
+
+[[change]]
+item = "setting-changed: .github/workflows/suiteguard.yml"
+reason = "Moves suiteguard from 0.3.0 to 0.4.0, which also reports an existing test that gains a mark pytest's settings leave out of the run, such as integration. The checks that run and their settings are unchanged."
