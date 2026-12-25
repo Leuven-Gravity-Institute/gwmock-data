@@ -27,7 +27,7 @@ jobs:
         runs-on: ubuntu-latest
         timeout-minutes: 30
         steps:
-            - uses: isaac-cf-wong/suiteguard@23a88f42c2a6b9c724c6476b7ed4ef9adfc14cf6 # v0.3.0
+            - uses: isaac-cf-wong/suiteguard@0d7303810e170693b9fb38a66239e074bb18c6f4 # v0.4.0
               with:
                   check: ${{ matrix.check }}
                   python-version: '3.13'
