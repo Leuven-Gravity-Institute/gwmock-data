@@ -896,3 +896,7 @@ reason = "An empty directory name, which made it check the working directory, is
 [[change]]
 item = "setting-changed: .github/workflows/suiteguard.yml"
 reason = "Moves suiteguard from 0.1.0 to 0.2.0, which also reports the configuration files that checkers read in place of pyproject.toml, such as pyrightconfig.json and ruff.toml, and pyright comments for a whole file. The checks that run and their settings are unchanged."
+
+[[change]]
+item = "setting-changed: .github/workflows/suiteguard.yml"
+reason = "Moves suiteguard from 0.2.0 to 0.3.0, which also reports a test that is kept in its file but no longer runs, and an equality assertion rewritten to a weaker one. The checks that run and their settings are unchanged."
