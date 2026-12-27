@@ -53,13 +53,13 @@ dev = [
   "pytest-mock>=3.17.0",
   "pytest>=9.2.0",
   # Looks for inputs that break the contracts in tests/test_position_contracts.py.
-  "hypothesis>=6.177.3",
+  "hypothesis>=6.178.0",
   "mutmut>=3.10.0",
   # Exact: a new release can report errors in unchanged code.
   "pyright==1.1.414",
   "zizmor>=1.33.1",
 ]
-docs = ["zensical>=0.1.7", "mkdocstrings-python>=2.0.12"]
+docs = ["zensical>=0.1.8", "mkdocstrings-python>=2.0.12"]
 build = ["hatch>=1.18.2"]
 release = ["git-cliff>=2.14.2"]
 
