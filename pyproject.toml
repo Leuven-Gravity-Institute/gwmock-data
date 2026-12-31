@@ -53,7 +53,7 @@ dev = [
   "pytest-mock>=3.17.0",
   "pytest>=9.2.0",
   # Looks for inputs that break the contracts in tests/test_position_contracts.py.
-  "hypothesis>=6.178.0",
+  "hypothesis>=6.179.0",
   "mutmut>=3.10.0",
   # Exact: a new release can report errors in unchanged code.
   "pyright==1.1.414",
