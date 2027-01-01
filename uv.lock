@@ -811,7 +811,7 @@ requires-dist = [
     { name = "gwpy", marker = "extra == 'gwpy'", specifier = ">=4.0.0" },
     { name = "h5py", marker = "extra == 'hdf5'", specifier = ">=3.13.0" },
     { name = "jax", marker = "extra == 'jax'", specifier = ">=0.5.0" },
-    { name = "numpy", specifier = ">=2.2" },
+    { name = "numpy", specifier = ">=2.3.0" },
     { name = "pycbc", marker = "extra == 'pycbc'", specifier = ">=2.8.0" },
     { name = "pyfive", specifier = ">=1.2.1" },
 ]
