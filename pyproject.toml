@@ -57,7 +57,7 @@ dev = [
   "mutmut>=3.10.0",
   # Exact: a new release can report errors in unchanged code.
   "pyright==1.1.414",
-  "zizmor>=1.33.1",
+  "zizmor>=1.34.0",
 ]
 docs = ["zensical>=0.1.8", "mkdocstrings-python>=2.0.12"]
 build = ["hatch>=1.18.2"]
