@@ -36,9 +36,9 @@ def test_indexing_by_position_name_and_length():
     assert len(stack) == 2
     assert stack[1] is stack["L1"]
     with pytest.raises(TypeError, match="got bool"):
-        stack[True]
+        _ = stack[True]
     with pytest.raises(TypeError, match="index must be int or str"):
-        stack[1.0]
+        _ = stack[1.0]
 
 
 @pytest.mark.parametrize(
