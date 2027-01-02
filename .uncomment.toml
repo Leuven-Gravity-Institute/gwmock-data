@@ -1,0 +1,17 @@
+[global]
+remove_todos = true
+remove_fixme = true
+remove_docs = false
+use_default_ignores = false
+preserve_patterns = [
+  "#:",
+  "# noqa",
+  "# type: ignore",
+  "# pyright: ",
+  "# pragma: no ",
+  "# fmt: ",
+  "# ruff: ",
+  "# isort: ",
+  "# nosec",
+  "# SPDX-",
+]

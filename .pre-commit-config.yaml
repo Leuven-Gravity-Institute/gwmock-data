@@ -1,7 +1,7 @@
 ci:
     # pre-commit.ci cannot run the zizmor and pyright hooks, which need uv;
     # they run in the jobs of the same names in .github/workflows/ci.yml instead.
-    skip: [zizmor, pyright]
+    skip: [zizmor, pyright, uncomment]
 
 repos:
     - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -93,3 +93,11 @@ repos:
             verbose: true
             pass_filenames: false
             files: ^(src/.*\.pyi?|scripts/type_check\.py|pyproject\.toml|uv\.lock)$
+          - id: uncomment
+            name:
+                no new code comments (explain in a docstring; ~keep only if
+                there is no other way)
+            entry: uv run uncomment --check --staged --changed-lines
+            language: system
+            types: [python]
+            require_serial: true

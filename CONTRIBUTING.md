@@ -108,6 +108,30 @@ submitting a pull request—this guide will help you get started.
     first, then change the code, then remove the old entry; the script notes entries that match
     nothing.
 
+    Explanations go in docstrings or in `docs/`, where readers find them and where they describe what
+    the code does. Code comments go out of date unnoticed, so please avoid new ones. CI and a
+    pre-commit hook report each comment that a change adds to or edits in a Python file, with
+    [uncomment](https://github.com/Goldziher/uncomment) and the settings in `.uncomment.toml`:
+
+    ```shell
+    git fetch https://github.com/Leuven-Gravity-Institute/gwmock-data.git main
+    git ls-files -z '*.py' | xargs -0 uv run uncomment --check --changed-lines --base FETCH_HEAD
+    ```
+
+    The first line fetches the project's own `main`, because the `main` of your fork can be older.
+
+    Comments on lines that you do not touch are not reported, and neither are instructions to tools,
+    such as `# noqa`, or `#:` lines, which document an attribute. Type comments such as
+    `# type: list[int]` are reported: write an annotation instead. A comment that you move is reported
+    when Git shows its line as changed: if you move code together with its comment, turn the comment
+    into a docstring or remove it where you can. Before you keep a comment, try a clearer name, a
+    smaller function or a docstring. If the code still cannot be understood without it, mark it with
+    `~keep`:
+
+    ```python
+    frames = frames[::-1]  # ~keep The library returns them newest first, against its own documentation.
+    ```
+
     Mutation testing checks that the tests actually fail when the code is wrong. It mutates a copy of
     the source under `mutants/` and is much slower than the unit suite, so run it on the code you
     touched rather than the whole package:

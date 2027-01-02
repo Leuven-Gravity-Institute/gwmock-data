@@ -904,3 +904,11 @@ reason = "Moves suiteguard from 0.2.0 to 0.3.0, which also reports a test that i
 [[change]]
 item = "setting-changed: .github/workflows/suiteguard.yml"
 reason = "Moves suiteguard from 0.3.0 to 0.4.0, which also reports an existing test that gains a mark pytest's settings leave out of the run, such as integration. The checks that run and their settings are unchanged."
+
+[[change]]
+item = "setting-changed: .github/workflows/ci.yml"
+reason = "Adds the job that reports new code comments in a pull request. No other job changes."
+
+[[change]]
+item = "setting-changed: .pre-commit-config.yaml"
+reason = "Adds the hook that reports new code comments, and skips it on pre-commit.ci, which cannot run uv. No other hook changes."
