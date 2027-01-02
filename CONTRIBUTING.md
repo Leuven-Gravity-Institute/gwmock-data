@@ -117,9 +117,11 @@ submitting a pull request—this guide will help you get started.
     git ls-files -z '*.py' | xargs -0 uv run uncomment --check --changed-lines --base origin/main
     ```
 
-    Comments that were there before are not reported, and neither are instructions to tools, such as
-    `# noqa`. Before you keep a comment, try a clearer name, a smaller function or a docstring. If the
-    code still cannot be understood without it, mark it with `~keep`:
+    Comments on lines that you do not touch are not reported, and neither are instructions to tools,
+    such as `# noqa`, or `#:` lines, which document an attribute. A comment that you move counts as
+    new: if you move code together with its comment, turn the comment into a docstring or remove it
+    where you can. Before you keep a comment, try a clearer name, a smaller function or a docstring.
+    If the code still cannot be understood without it, mark it with `~keep`:
 
     ```python
     frames = frames[::-1]  # ~keep The library returns them newest first, against its own documentation.

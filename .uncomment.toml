@@ -4,6 +4,7 @@ remove_fixme = true
 remove_docs = false
 use_default_ignores = false
 preserve_patterns = [
+  "#:",
   "# noqa",
   "# type: ignore",
   "# pyright: ",
