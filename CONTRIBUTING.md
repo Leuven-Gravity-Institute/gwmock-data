@@ -114,14 +114,19 @@ submitting a pull request—this guide will help you get started.
     [uncomment](https://github.com/Goldziher/uncomment) and the settings in `.uncomment.toml`:
 
     ```shell
-    git ls-files -z '*.py' | xargs -0 uv run uncomment --check --changed-lines --base origin/main
+    git fetch https://github.com/Leuven-Gravity-Institute/gwmock-data.git main
+    git ls-files -z '*.py' | xargs -0 uv run uncomment --check --changed-lines --base FETCH_HEAD
     ```
 
+    The first line fetches the project's own `main`, because the `main` of your fork can be older.
+
     Comments on lines that you do not touch are not reported, and neither are instructions to tools,
-    such as `# noqa`, or `#:` lines, which document an attribute. A comment that you move counts as
-    new: if you move code together with its comment, turn the comment into a docstring or remove it
-    where you can. Before you keep a comment, try a clearer name, a smaller function or a docstring.
-    If the code still cannot be understood without it, mark it with `~keep`:
+    such as `# noqa`, or `#:` lines, which document an attribute. Type comments such as
+    `# type: list[int]` are reported: write an annotation instead. A comment that you move is reported
+    when Git shows its line as changed: if you move code together with its comment, turn the comment
+    into a docstring or remove it where you can. Before you keep a comment, try a clearer name, a
+    smaller function or a docstring. If the code still cannot be understood without it, mark it with
+    `~keep`:
 
     ```python
     frames = frames[::-1]  # ~keep The library returns them newest first, against its own documentation.
