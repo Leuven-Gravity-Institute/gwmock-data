@@ -309,7 +309,7 @@ _WINDOW_FIT_MAX_DEGREE = 64
 def kaiser_window_chebyshev(beta: float, tolerance: float = _WINDOW_FIT_TOLERANCE) -> tuple[float, ...] | None:
     """Cache-normalising wrapper; see :func:`_kaiser_window_chebyshev` for the fit itself.
 
-    ``float()`` before the cache, on a reviewer's finding: ``32`` and ``32.0`` are distinct keys to
+    ``float()`` before the cache: ``32`` and ``32.0`` are distinct keys to
     ``lru_cache`` but the same Kaiser window, so an int caller silently paid for a second fit and
     filled a slot. numpy scalars have the same problem.
     """
@@ -357,7 +357,7 @@ def _kaiser_window_chebyshev(beta: float, tolerance: float) -> tuple[float, ...]
     alternates -- 260 accepted at degree 64, 262 not, 264 accepted, 266 through 270 not, 272
     accepted -- because degree 64's error oscillates with beta rather than decreasing. A caller in
     that band gets the ``i0`` path and **no speedup**, and bisecting for a clean threshold will
-    mislead, as it did during review. Such a configuration needs taps of roughly 1000 or more, so it
+    mislead. Such a configuration needs taps of roughly 1000 or more, so it
     is far from the default, but it is legal and it is not an error.
 
     Returns:
@@ -375,7 +375,7 @@ def _kaiser_window_chebyshev(beta: float, tolerance: float) -> tuple[float, ...]
     def sampling(uniform: int, decades: int, offset: float) -> np.ndarray:
         """Uniform points plus logarithmic clusters at **both** ends of [0, 1].
 
-        Both ends, on a reviewer's counterexample. The first version clustered only at ``v -> 1``,
+        Both ends. The first version clustered only at ``v -> 1``,
         where the window is smallest -- but the polynomial's difficulty is at ``v -> 0``, and at
         ``beta = 16.046`` an independent search found 1,243 points over target there, worst
         1.03e-13, while the fitting grid saw 9.97e-14 and accepted.
@@ -402,12 +402,11 @@ def _kaiser_window_chebyshev(beta: float, tolerance: float) -> tuple[float, ...]
     # error between its points: this is a measured bound with headroom, not a proof, and the
     # docstring says so rather than calling 1e-13 guaranteed.
     #
-    # The margin's size is measured, and by adversarial sweeps rather than by this file's author --
-    # who got it wrong twice. Worst inter-grid slippage found by an independent search: **1.54x**
+    # The margin's size is measured. Worst inter-grid slippage found by an independent search: **1.54x**
     # (check grid against a denser one, near beta = 260-280 at degree 64), so a fit accepted at
     # 0.5 * tolerance can be up to ~0.77 * tolerance in truth: the 2x margin holds with about 1.3x
-    # residual headroom. My own earlier notes put that slippage at 3% and then 1.37x; both came from
-    # measuring only where my own sweep peaked.
+    # residual headroom. Narrower sweeps gave 3% and then 1.37x,
+    # because they missed the peak.
     #
     # Why the margin is not sampling luck: `i0` is even, so the sqrt branch cancels and
     # `i0(beta * sqrt(1 - v)) / i0(beta)` is analytic on [0, 1]. Every extremum of the error is
